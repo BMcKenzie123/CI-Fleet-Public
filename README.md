@@ -258,7 +258,7 @@ See [docs/operations/](docs/operations/) for the full procedures.
 
 ## License
 
-TBD.
+MIT
 
 ## Phase 1 verification (2026-04-27)
 
