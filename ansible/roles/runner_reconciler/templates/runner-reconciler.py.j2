@@ -1,0 +1,305 @@
+#!/usr/bin/env python3
+# {{ ansible_managed }}
+"""ci-fleet runner reconciler — auto-heal de-registered light runners.
+
+One-shot per timer tick. Reads ci_fleet_runner_online from
+github-runner-exporter, tracks per-runner offline duration in a
+local state file, and re-runs the github_runner role on any runner
+that has been offline longer than the threshold and is not in
+post-attempt backoff.
+
+Constraints (Phase 8x design):
+  - Only one reconciler instance runs at a time (flock).
+  - Re-register backoff: at most one attempt per backoff window per
+    runner, regardless of how often the timer fires.
+  - Heavy tier excluded — config-driven, not hardcoded.
+
+Observability:
+  - Structured JSON to journald (stdout, picked up by the systemd
+    unit's StandardOutput=journal).
+  - ci_fleet_reconciler_recovery_total{runner_name,result} written
+    to a Prometheus textfile-collector .prom file. The host-level
+    node_exporter (operator-managed, out of scope for ci-fleet)
+    scrapes the file if its --collector.textfile.directory is
+    pointed at the state directory.
+
+Stdlib-only: the role does not install any pip packages on the host.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+
+# Rendered from role defaults so an operator override flows through.
+EXPORTER_URL = "{{ reconciler_exporter_url }}"
+EXPORTER_TIMEOUT = {{ reconciler_exporter_timeout_seconds }}
+OFFLINE_THRESHOLD_SECONDS = {{ reconciler_offline_threshold_seconds }}
+BACKOFF_SECONDS = {{ reconciler_backoff_seconds }}
+TARGET_CLASSES = {{ reconciler_target_classes | to_json }}
+
+STATE_PATH = Path("{{ reconciler_state_path }}")
+METRICS_PATH = Path("{{ reconciler_metrics_path }}")
+LOCK_PATH = Path("{{ reconciler_lock_path }}")
+
+ANSIBLE_PLAYBOOK_BIN = "{{ reconciler_ansible_playbook_bin }}"
+INVENTORY_DIR = "{{ reconciler_inventory_dir }}"
+RECONCILE_PLAYBOOK = "{{ reconciler_reconcile_playbook }}"
+VAULT_PASSWORD_FILE = "{{ reconciler_vault_password_file }}"
+SUBPROCESS_TIMEOUT = {{ reconciler_subprocess_timeout_seconds }}
+
+
+# Prometheus exposition format: `metric_name{label="v",label2="v2"} VAL [TS]`.
+# Match only the labels we care about; the exporter emits more.
+_METRIC_RE = re.compile(
+    r'^ci_fleet_runner_online\{(?P<labels>[^}]*)\}\s+(?P<value>\S+)'
+)
+_LABEL_RE = re.compile(r'(\w+)="([^"]*)"')
+
+
+def _log(event: str, **fields: Any) -> None:
+    """Single-line JSON to stdout. systemd's StandardOutput=journal
+    forwards this into journald with the unit's identifier; existing
+    Loki / journal-tail tooling picks it up.
+    """
+    record = {"ts": time.time(), "event": event, **fields}
+    print(json.dumps(record), flush=True)
+
+
+@contextmanager
+def _flock(path: Path):
+    """Non-blocking flock. If another reconciler invocation holds
+    the lock, exit cleanly (the timer will fire again next tick).
+    Race window between two adjacent ticks would otherwise allow
+    two ansible-playbook invocations against the same inventory,
+    which the github_runner role isn't designed to tolerate.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "w")
+    try:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        _log("lock_busy", path=str(path))
+        f.close()
+        sys.exit(0)
+    try:
+        yield
+    finally:
+        fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        f.close()
+
+
+def _load_state() -> dict[str, Any]:
+    if not STATE_PATH.exists():
+        return {"runners": {}, "recovery_total": {}}
+    try:
+        return json.loads(STATE_PATH.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        _log("state_load_error", error=str(exc), path=str(STATE_PATH))
+        return {"runners": {}, "recovery_total": {}}
+
+
+def _save_state(state: dict[str, Any]) -> None:
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
+    tmp.replace(STATE_PATH)
+
+
+def _scrape_exporter() -> list[dict[str, Any]]:
+    """Return [{name, runner_class, online}] for every runner the
+    exporter knows about. Stdlib urllib so the host doesn't need a
+    requests/httpx install.
+    """
+    req = urllib.request.Request(  # noqa: S310 - URL is operator-controlled, role default
+        f"{EXPORTER_URL}/metrics",
+        headers={"User-Agent": "ci-fleet-runner-reconciler/1"},
+    )
+    with urllib.request.urlopen(req, timeout=EXPORTER_TIMEOUT) as resp:  # noqa: S310
+        body = resp.read().decode("utf-8", errors="replace")
+
+    runners: list[dict[str, Any]] = []
+    for line in body.splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        m = _METRIC_RE.match(line)
+        if not m:
+            continue
+        labels = dict(_LABEL_RE.findall(m.group("labels")))
+        try:
+            value = int(float(m.group("value")))
+        except ValueError:
+            continue
+        runners.append(
+            {
+                "name": labels.get("name", ""),
+                "runner_class": labels.get("runner_class", ""),
+                "online": value == 1,
+            }
+        )
+    return runners
+
+
+def _reconcile_runner(name: str) -> tuple[bool, str]:
+    """Run runners-reconcile.yml for one runner. Return (ok, stderr_tail).
+    The playbook itself is idempotent and finishes in ~10 s on a
+    warm LXC; a wedged invocation hits the subprocess timeout and
+    is reported as failure (the timer will retry after the backoff).
+    """
+    cmd = [
+        ANSIBLE_PLAYBOOK_BIN,
+        "-i",
+        INVENTORY_DIR,
+        RECONCILE_PLAYBOOK,
+        "--vault-password-file",
+        VAULT_PASSWORD_FILE,
+        "-e",
+        f"reconciler_target_runner={name}",
+    ]
+    try:
+        proc = subprocess.run(  # noqa: S603 - command list is fully literal
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=SUBPROCESS_TIMEOUT,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"timed out after {SUBPROCESS_TIMEOUT}s"
+    if proc.returncode == 0:
+        return True, ""
+    # Tail of stderr is enough for journald — the full playbook
+    # output is multi-KB and noisy. Operator can re-run manually
+    # for the full picture.
+    tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-5:]
+    return False, "\n".join(tail)
+
+
+def _write_metrics(recovery_total: dict[str, dict[str, int]]) -> None:
+    """Emit a Prometheus textfile-collector .prom snapshot. Atomic
+    write so a half-flushed file never gets scraped.
+    """
+    METRICS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "# HELP ci_fleet_reconciler_recovery_total Total reconciler recovery attempts.",
+        "# TYPE ci_fleet_reconciler_recovery_total counter",
+    ]
+    for runner_name, results in sorted(recovery_total.items()):
+        for result, count in sorted(results.items()):
+            lines.append(
+                {% raw %}f'ci_fleet_reconciler_recovery_total{{runner_name="{runner_name}",result="{result}"}} {count}'{% endraw %}
+            )
+    body = "\n".join(lines) + "\n"
+    tmp = METRICS_PATH.with_suffix(".prom.tmp")
+    tmp.write_text(body)
+    tmp.replace(METRICS_PATH)
+
+
+def _bump(recovery_total: dict[str, dict[str, int]], name: str, result: str) -> None:
+    runner_results = recovery_total.setdefault(name, {})
+    runner_results[result] = runner_results.get(result, 0) + 1
+
+
+def main() -> int:
+    with _flock(LOCK_PATH):
+        state = _load_state()
+        runners_state: dict[str, Any] = state.setdefault("runners", {})
+        recovery_total: dict[str, dict[str, int]] = state.setdefault(
+            "recovery_total", {}
+        )
+        now = time.time()
+
+        try:
+            runners = _scrape_exporter()
+        except (urllib.error.URLError, TimeoutError) as exc:
+            # Exporter unreachable is its own alert
+            # (CiFleetRunnerExporterDown). The reconciler can't make
+            # decisions without the signal, so log and bail; metrics
+            # file is left untouched so the previous tick's counts
+            # remain scrapeable.
+            _log("exporter_unreachable", error=str(exc), url=EXPORTER_URL)
+            return 0
+
+        # Restrict to in-scope classes early so we don't accumulate
+        # heavy-tier offline state we'll never act on.
+        runners = [
+            r for r in runners
+            if r["runner_class"] in TARGET_CLASSES and r["name"]
+        ]
+
+        for r in runners:
+            name = r["name"]
+            entry = runners_state.setdefault(name, {})
+            if r["online"]:
+                # Healthy: clear any pending offline marker. The
+                # last-attempt timestamp survives so the backoff
+                # still applies if the same runner flaps offline
+                # within the backoff window.
+                if entry.pop("first_offline_seen", None) is not None:
+                    _log("runner_recovered", runner_name=name)
+                continue
+
+            first_seen = entry.setdefault("first_offline_seen", now)
+            offline_for = now - first_seen
+            last_attempt = entry.get("last_attempt_ts")
+            in_backoff = (
+                last_attempt is not None
+                and (now - last_attempt) < BACKOFF_SECONDS
+            )
+
+            if offline_for < OFFLINE_THRESHOLD_SECONDS:
+                continue
+            if in_backoff:
+                _log(
+                    "runner_in_backoff",
+                    runner_name=name,
+                    offline_for_s=int(offline_for),
+                    seconds_until_retry=int(
+                        BACKOFF_SECONDS - (now - last_attempt)
+                    ),
+                )
+                continue
+
+            _log(
+                "runner_reconcile_start",
+                runner_name=name,
+                offline_for_s=int(offline_for),
+            )
+            ok, stderr_tail = _reconcile_runner(name)
+            entry["last_attempt_ts"] = now
+            entry["last_result"] = "ok" if ok else "error"
+            result_label = "ok" if ok else "error"
+            _bump(recovery_total, name, result_label)
+            _log(
+                "runner_reconcile_done",
+                runner_name=name,
+                result=result_label,
+                stderr_tail=stderr_tail if not ok else "",
+            )
+
+        # Drop state for runners the exporter no longer knows about
+        # (e.g. operator deleted them from inventory). Keeps the
+        # file from growing unboundedly.
+        live_names = {r["name"] for r in runners}
+        for stale in list(runners_state.keys()):
+            if stale not in live_names:
+                del runners_state[stale]
+
+        _save_state(state)
+        _write_metrics(recovery_total)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

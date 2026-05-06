@@ -1,0 +1,37 @@
+---
+# Smoke test for the light runner class. Triggering this is the real
+# verification that auth-helper → registration → ./run.sh → exit →
+# systemd restart → re-register works end-to-end on a ci-light LXC.
+#
+# Triggers:
+#   - workflow_dispatch — operator runs `gh workflow run runner-smoke-light.yml`
+#     after deploying or rotating a light runner.
+#   - push to main, but only when this file changes — keeps the
+#     workflow self-validating without spamming the fleet on every PR.
+#
+# Note: this targets the same private repo (ci-fleet itself). Phase 5
+# adds the network-isolation rules that make it safe to expose runners
+# to public-repo PRs; until then, no public repo can use these runners.
+name: Runner smoke test (light)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/runner-smoke-light.yml
+
+jobs:
+  hello:
+    runs-on: [self-hosted, linux, app1, light]
+    steps:
+      - name: Identity
+        run: echo "Hello from $(hostname) (light) running as $(whoami)"
+      - name: OS release
+        run: cat /etc/os-release
+      - name: CPU count (expect 2 from ci-light profile)
+        run: grep -c ^processor /proc/cpuinfo
+      - name: Memory (expect ~4GB from ci-light profile)
+        run: free -h | grep Mem
+      - name: Runner env
+        run: env | grep -i runner | sort

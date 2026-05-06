@@ -1,0 +1,13 @@
+---
+# Output path for the generated file_sd target list. The monitoring
+# team copies this into their Prometheus instance's file_sd_configs
+# directory. Path is relative to the playbook's repo root so the
+# generated file is checked in alongside the rest of the handoff
+# artifacts.
+prometheus_targets_output_path: "{{ playbook_dir }}/../../docs/observability/file_sd_targets.json"
+
+# Job name applied to the ci-fleet-namespaced services. node_exporter
+# targets get a separate job so per-host metrics are easy to filter
+# (job="ci-fleet-node") vs. service-specific metrics (job="ci-fleet").
+prometheus_targets_service_job: "ci-fleet"
+prometheus_targets_node_job: "ci-fleet-node"

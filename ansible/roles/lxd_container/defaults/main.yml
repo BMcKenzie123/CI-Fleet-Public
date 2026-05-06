@@ -1,0 +1,5 @@
+---
+container_name: ""
+container_class: light
+container_image: "ubuntu/24.04/cloud"
+container_image_server: "https://images.linuxcontainers.org"

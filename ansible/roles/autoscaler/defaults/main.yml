@@ -1,0 +1,101 @@
+---
+# autoscaler — host-level systemd service that scales the ci-light
+# runner pool between watermarks. Phase 8b. Most knobs flow in from
+# tenants.ci.autoscaler (see group_vars/lxd_hosts/tenants.yml); the
+# defaults here are pinned to the ADR-0022 values so a missing key
+# can't silently disable the floor or raise the ceiling.
+#
+# Placement note: this is the only ci-fleet role that targets the
+# host directly rather than provisioning an LXC. ADR-0025 has the
+# rationale.
+
+# Source of truth for runtime config. The playbook sets this from
+# inventory; the role's tasks copy individual fields out below so
+# tests / molecule can override piecemeal.
+autoscaler_config: "{{ ci_autoscaler | default({}) }}"
+
+autoscaler_enabled: "{{ autoscaler_config.enabled | default(false) }}"
+
+# Watermark / range knobs. Pinned defaults match ADR-0022.
+autoscaler_min_light: "{{ autoscaler_config.min_light | default(2) }}"
+autoscaler_max_light: "{{ autoscaler_config.max_light | default(8) }}"
+autoscaler_scale_up_idle_threshold: "{{ autoscaler_config.scale_up_idle_threshold | default(1) }}"
+autoscaler_scale_up_for: "{{ autoscaler_config.scale_up_for | default(60) }}"
+autoscaler_scale_down_idle_threshold: "{{ autoscaler_config.scale_down_idle_threshold | default(3) }}"
+autoscaler_scale_down_for: "{{ autoscaler_config.scale_down_for | default(600) }}"
+autoscaler_static_range: "{{ autoscaler_config.static_range | default([1, 4]) }}"
+autoscaler_dynamic_range: "{{ autoscaler_config.dynamic_range | default([5, 99]) }}"
+autoscaler_poll_interval: "{{ autoscaler_config.poll_interval | default(15) }}"
+
+# Runner profile + labels for newly created light runners. Match
+# the static-range entries in tenants.ci.runners; if the operator
+# changes the static-range labels (e.g. adds a custom label) they
+# must update this in lockstep so dynamic + static runners are
+# scrape-and-route compatible.
+autoscaler_runner_profile: ci-light
+autoscaler_runner_labels: "self-hosted,linux,app1,light"
+
+# Service identity.
+autoscaler_user: ci-fleet-autoscaler
+autoscaler_group: ci-fleet-autoscaler
+autoscaler_service_name: ci-fleet-autoscaler
+autoscaler_listen_addr: 127.0.0.1
+autoscaler_listen_port: 9303
+autoscaler_exporter_url: "http://{{ runner_exporter_ip }}:{{ runner_exporter_port }}"
+
+# Filesystem layout.
+autoscaler_install_dir: /opt/ci-fleet
+autoscaler_venv_dir: /opt/ci-fleet/autoscaler/.venv
+autoscaler_state_dir: /var/lib/ci-fleet/autoscaler
+autoscaler_state_path: "{{ autoscaler_state_dir }}/state.json"
+# ANSIBLE_LOCAL_TEMP override for the service-side ansible-playbook
+# subprocess. /var/tmp persists across reboots, is not covered by
+# ProtectSystem=strict, and is writable for system users without a
+# home directory. Must match `ActionRunnerConfig.ansible_local_temp`
+# in autoscaler/autoscaler/actions.py.
+autoscaler_ansible_local_temp: /var/lib/ci-fleet/autoscaler/ansible-home
+autoscaler_repo_dir: "{{ autoscaler_install_dir }}"
+autoscaler_inventory_dir: "{{ autoscaler_install_dir }}/ansible/inventory/production"
+autoscaler_nuke_runner_script: "{{ autoscaler_install_dir }}/scripts/nuke-runner.sh"
+autoscaler_python_bin: /usr/bin/python3
+autoscaler_ansible_playbook_bin: /usr/bin/ansible-playbook
+autoscaler_sudo_bin: /usr/bin/sudo
+
+# Source for the install: the role rsyncs `autoscaler_source_dir`
+# (the operator's checkout of ci-fleet) into autoscaler_install_dir
+# so the host service runs against a stable copy regardless of
+# where the operator's workspace lives. Default uses the playbook
+# directory so molecule + production both work.
+autoscaler_source_dir: "{{ playbook_dir }}/.."
+
+# Vault password access for the service. The autoscaler shells out
+# to ansible-playbook autoscaler-create-runner.yml, which reads
+# encrypted vars from group_vars/all/vault.yml and therefore needs
+# the same passphrase the operator uses interactively. The role
+# copies the file from `autoscaler_vault_password_src` (operator-
+# side, defaults to the convention from docs/operations/vault-setup.md)
+# into `autoscaler_vault_password_dest` (service-side, root-owned,
+# group-readable only by the autoscaler user). ANSIBLE_VAULT_PASSWORD_FILE
+# in the env file points the service at the destination path.
+autoscaler_vault_password_src: "{{ lookup('env', 'HOME') }}/.config/ci-fleet/vault-pass"
+autoscaler_vault_password_dest: /etc/ci-fleet/vault-pass
+
+# GitHub org used by nuke-runner.sh for runner deregistration. Pinned
+# here (rather than relying on the script's bmckenziedev fallback) so
+# a future fork doesn't silently delete the wrong org's runners.
+autoscaler_github_org: bmckenziedev
+
+# PAT for runner administration. Sourced from the CI_FLEET_GH_TOKEN
+# environment variable at apply time — not from ansible-vault.
+#
+# Runtime delivery:
+#   - CD: a deploy job exports `CI_FLEET_GH_TOKEN: ${{ secrets.CI_FLEET_GH_TOKEN }}`
+#         on the job's `env:` and runs ansible-playbook in that env.
+#   - Manual: operator does `export CI_FLEET_GH_TOKEN=ghp_...` before
+#             running ansible-playbook locally.
+#
+# An assert at the top of tasks/main.yml fails loudly if this resolves
+# to empty, so a missing env var is caught at the playbook entrypoint
+# rather than when the deployed autoscaler tries to call gh and 401s
+# in production.
+autoscaler_github_pat: "{{ lookup('env', 'CI_FLEET_GH_TOKEN') }}"

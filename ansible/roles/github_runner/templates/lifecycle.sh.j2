@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# {{ ansible_managed }}
+#
+# Ephemeral runner lifecycle. systemd starts this script; it runs the
+# actions-runner agent for exactly one job, exits, and lets the unit's
+# Restart=always pull it back through the loop with a fresh
+# registration token. See ADR-0012 for why this is the whole pattern.
+#
+# All inputs are environment variables, set by the github-runner.service
+# unit. The script does not read inventory, vault, or any disk state
+# beyond what's already inside the runner's own install dir.
+
+set -euo pipefail
+
+: "${AUTH_HELPER_URL:?AUTH_HELPER_URL is required}"
+: "${RUNNER_NAME:?RUNNER_NAME is required}"
+: "${RUNNER_LABELS:?RUNNER_LABELS is required}"
+: "${RUNNER_ORG_URL:?RUNNER_ORG_URL is required}"
+: "${RUNNER_RUNNERGROUP:?RUNNER_RUNNERGROUP is required}"
+: "${RUNNER_INSTALL_DIR:?RUNNER_INSTALL_DIR is required}"
+
+log() { printf '[lifecycle] %s\n' "$*"; }
+
+fetch_token() {
+    # The auth-helper accepts an empty body; runner_group is informational
+    # and ignored on the server side (see auth-helper TokenRequest doc).
+    local resp
+    if ! resp="$(curl --fail --silent --show-error \
+            --connect-timeout 5 --max-time 15 \
+            --request POST \
+            --header 'Content-Type: application/json' \
+            --data '{}' \
+            "${AUTH_HELPER_URL}/registration-token")"; then
+        log "ERROR: auth-helper unreachable or returned non-2xx"
+        return 1
+    fi
+    local token
+    token="$(printf '%s' "$resp" | jq -r '.token // empty')"
+    if [[ -z "$token" ]]; then
+        log "ERROR: auth-helper response missing .token"
+        log "response: $resp"
+        return 1
+    fi
+    printf '%s' "$token"
+}
+
+cd "$RUNNER_INSTALL_DIR"
+
+# Best-effort: tear down any stale registration this runner left behind.
+# A fresh container has no registration to remove, so the call no-ops.
+# Use a separate token for the remove step — registration tokens are
+# single-use, and we don't want to consume the one we'll register with.
+log "fetching token for cleanup of any stale registration"
+remove_token="$(fetch_token)" || {
+    log "WARNING: could not fetch removal token; skipping pre-clean"
+    remove_token=""
+}
+if [[ -n "$remove_token" ]]; then
+    ./config.sh remove --token "$remove_token" >/dev/null 2>&1 || true
+fi
+
+log "fetching registration token"
+register_token="$(fetch_token)"
+
+log "registering as ephemeral runner '$RUNNER_NAME' against $RUNNER_ORG_URL"
+./config.sh \
+    --url "$RUNNER_ORG_URL" \
+    --token "$register_token" \
+    --name "$RUNNER_NAME" \
+    --runnergroup "$RUNNER_RUNNERGROUP" \
+    --labels "$RUNNER_LABELS" \
+    --ephemeral \
+    --unattended \
+    --replace
+
+log "running one job, then exiting"
+exec ./run.sh

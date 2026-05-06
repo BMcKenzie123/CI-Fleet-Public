@@ -1,0 +1,136 @@
+---
+# lxd_bridge: declarative LXD-managed bridges driven by inventory.
+#
+# Idempotency strategy: for each declared bridge,
+#   1. Read current LXD state with `lxc network show <name>` (yaml).
+#   2. Build the set of `key=value` pairs we want to be set (only the
+#      keys we actually manage — operator-set extras are left alone).
+#   3. Apply each diverging key with `lxc network set`. No-op if the
+#      key already matches.
+# This avoids `lxc network edit` (which always reports change) and avoids
+# replacing the whole config (which would clobber operator extras).
+
+- name: Resolve declared bridges with defaults applied
+  # The `combine` filter lets the right-hand operand win on key
+  # collision, so we put defaults on the left and the declared bridge
+  # on the right — declared values override defaults, not the other
+  # way around. Iterating via set_fact builds the list one entry at a
+  # time so the merge direction stays explicit and obvious.
+  ansible.builtin.set_fact:
+    lxd_bridge_resolved: >-
+      {{
+        (lxd_bridge_resolved | default([]))
+        + [lxd_bridge_defaults | combine(item, recursive=False)]
+      }}
+  loop: "{{ lxd_bridges }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: List existing LXD-managed networks
+  ansible.builtin.command: lxc network list --format=csv
+  register: lxd_bridge_existing_raw
+  changed_when: false
+  check_mode: false
+
+- name: Build the set of existing bridge names
+  ansible.builtin.set_fact:
+    lxd_bridge_existing_names: >-
+      {{
+        lxd_bridge_existing_raw.stdout_lines
+        | map('split', ',')
+        | map('first')
+        | list
+      }}
+
+- name: Create bridges that do not yet exist
+  ansible.builtin.command: >-
+    lxc network create {{ item.name }} --type=bridge
+  loop: "{{ lxd_bridge_resolved }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: item.name not in lxd_bridge_existing_names
+  register: lxd_bridge_create
+  changed_when: lxd_bridge_create.rc == 0
+
+- name: Read current bridge config (yaml)
+  # Skip the read for bridges that don't yet exist on the host: in
+  # --check mode the create task above is simulated rather than
+  # executed, so `lxc network show` would fail with "Network not
+  # found". For not-yet-existing bridges we treat current state as
+  # empty in the compose step below — every desired key then shows as
+  # a would-set in the diff. For existing bridges we force the read
+  # even under --check (`check_mode: false`) so dry-run can compute
+  # the actual drift against current state.
+  ansible.builtin.command: "lxc network show {{ item.name }}"
+  loop: "{{ lxd_bridge_resolved }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: item.name in lxd_bridge_existing_names
+  register: lxd_bridge_current
+  changed_when: false
+  check_mode: false
+
+- name: Compose desired-config diffs per bridge
+  # `want` is a list of {key, value} dicts so the apply task can iterate
+  # via `subelements`, which requires a list-typed sub-attribute.
+  # A skipped read (bridge not yet on the host) collapses to
+  # `current: {}`, so every populated `want` entry diverges and the
+  # apply tasks treat the bridge as created-from-scratch.
+  ansible.builtin.set_fact:
+    lxd_bridge_desired: >-
+      {{
+        lxd_bridge_desired | default([]) +
+        [{
+          'name': item.0.name,
+          'description': item.0.description | default(''),
+          'current': ({} if (item.1.skipped | default(false))
+                      else (item.1.stdout | from_yaml).config | default({})),
+          'want': [
+            {'key': 'ipv4.address',       'value': item.0.ipv4_address},
+            {'key': 'ipv4.nat',           'value': (item.0.ipv4_nat | string | lower)},
+            {'key': 'ipv4.dhcp',          'value': (item.0.ipv4_dhcp | string | lower)},
+            {'key': 'ipv4.dhcp.ranges',   'value': (item.0.ipv4_dhcp_ranges | default(''))},
+            {'key': 'ipv6.address',       'value': item.0.ipv6_address},
+            {'key': 'dns.mode',           'value': item.0.dns_mode},
+            {'key': 'dns.domain',         'value': (item.0.dns_domain | default(''))},
+            {'key': 'user.firewall_zone', 'value': (item.0.firewall_zone | default(''))},
+          ]
+        }]
+      }}
+  loop: "{{ lxd_bridge_resolved | zip(lxd_bridge_current.results) | list }}"
+  loop_control:
+    label: "{{ item.0.name }}"
+
+- name: Apply diverging config keys
+  ansible.builtin.command: >-
+    lxc network set {{ item.0.name }} {{ item.1.key }} {{ item.1.value }}
+  loop: >-
+    {{
+      lxd_bridge_desired
+      | subelements('want', skip_missing=True)
+      | rejectattr('1.value', 'equalto', '')
+      | selectattr('1.value', 'ne', None)
+      | list
+    }}
+  loop_control:
+    label: "{{ item.0.name }}: {{ item.1.key }}"
+  when:
+    - (item.0.current[item.1.key] | default('')) | string != item.1.value | string
+  register: lxd_bridge_set
+  changed_when: lxd_bridge_set.rc == 0
+
+- name: Apply bridge descriptions when set
+  ansible.builtin.command: >-
+    lxc network set {{ item.name }} user.description {{ item.description | quote }}
+  loop: "{{ lxd_bridge_desired }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when:
+    - item.description | length > 0
+    - (item.current['user.description'] | default('')) != item.description
+  register: lxd_bridge_desc
+  changed_when: lxd_bridge_desc.rc == 0
+
+- name: Integrate with host firewall (UFW or warn for bare nftables)
+  ansible.builtin.include_tasks: firewall_ufw.yml
+  when: lxd_bridge_manage_firewall | bool

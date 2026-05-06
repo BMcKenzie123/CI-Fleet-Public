@@ -1,0 +1,22 @@
+---
+galaxy_info:
+  role_name: github_runner
+  author: ci-fleet
+  description: Install + supervise an ephemeral GitHub Actions runner inside an LXD container.
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+  galaxy_tags:
+    - github
+    - ci
+
+# No hard dependency on github_app_auth: the runner role talks to
+# auth-helper over HTTP (10.50.0.5:8080), not via Ansible. The actual
+# bring-up order is encoded in playbooks/site.yml (auth-helper before
+# runners). Listing it here would force a re-apply of the auth-helper
+# role on every runner add — exactly the opposite of what idempotency
+# requires.
+dependencies: []

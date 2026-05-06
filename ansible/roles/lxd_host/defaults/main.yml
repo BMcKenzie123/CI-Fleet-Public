@@ -1,0 +1,15 @@
+---
+# Substrate-level expectations of the LXD daemon. Defaults match the
+# state currently on app-1 so the first apply is a no-op.
+lxd_required: true
+lxd_required_version_min: "5.21"
+
+# Operator account that must be in the `lxd` group to talk to the
+# daemon socket without sudo. Default is the user running the playbook
+# locally; override in inventory if the deploy account differs.
+lxd_operator_user: "{{ ansible_user_id }}"
+
+# Default storage pool that downstream roles assume exists. The
+# lxd_storage role validates this pool's existence; this role only
+# fails-fast if the pool is missing.
+lxd_default_storage_pool: "default"

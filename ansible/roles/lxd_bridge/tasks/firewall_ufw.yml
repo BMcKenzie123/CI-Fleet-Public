@@ -1,0 +1,140 @@
+---
+# Host-firewall integration for declared bridges. Applies one of three
+# strategies depending on what's installed:
+#   1. UFW present + active   → apply allow-in/out and route-in/out per
+#      bridge interface. ADR-0011 explains why this lives here.
+#   2. Bare nftables present  → warn the operator that bridge traffic
+#      may be filtered by host nftables rules outside substrate's
+#      management.
+#   3. Neither present         → silent succeed (operator chose no host
+#      firewall).
+#
+# Activity is detected by parsing `ufw status`, not by checking the
+# systemd unit. On Ubuntu, UFW is a one-shot that programs rules
+# during `ufw enable` and exits — its systemd unit reports inactive
+# even when the rules are loaded and enforcing. `ufw status` prints
+# `Status: active` iff UFW is actually doing its job, regardless of
+# how the unit looks.
+#
+# `ufw status`, the `community.general.ufw` module, and `nft list
+# ruleset` all require root. The substrate play deliberately runs as
+# the operator (`become: false`) because LXD itself is reachable
+# through group membership on the unix socket, but the firewall
+# integration is the one block that genuinely needs privilege —
+# `ufw status` returns rc=1 with empty stdout for non-root callers,
+# which silently flips `ufw_active` to false and skips rule
+# application even when UFW is enabled. Hence per-task `become: true`
+# below: scoped narrowly to the tasks that shell out to ufw/nft, so
+# the rest of the role keeps its unprivileged posture.
+#
+# Binary detection uses `stat` on the canonical path rather than
+# `command -v ufw`: `ansible.builtin.command` does not invoke a
+# shell, and `command` is a shell builtin with no on-disk
+# executable, so the previous form always returned rc=2 (ENOENT)
+# and `failed_when: false` masked the failure — collapsing every
+# downstream `when: ufw_path.rc == 0` gate to false even on hosts
+# where UFW was installed and active. The earlier v1 patch added
+# `become: true` to the read step, but that step was already
+# being skipped upstream, so the fix had no effect at runtime.
+
+- name: Detect ufw binary
+  ansible.builtin.stat:
+    path: /usr/sbin/ufw
+  register: lxd_bridge_ufw_stat
+  check_mode: false
+
+- name: Read UFW status
+  ansible.builtin.command:
+    cmd: ufw status
+  register: ufw_status_cmd
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  become: true
+  when: lxd_bridge_ufw_stat.stat.exists | bool
+
+- name: Compute UFW activity
+  ansible.builtin.set_fact:
+    ufw_active: >-
+      {{
+        (lxd_bridge_ufw_stat.stat.exists | bool)
+        and ('Status: active' in (ufw_status_cmd.stdout | default('')))
+      }}
+
+- name: Apply UFW allow rules per bridge (incoming on bridge iface)
+  community.general.ufw:
+    rule: allow
+    direction: in
+    interface: "{{ item.name }}"
+  loop: "{{ lxd_bridge_resolved }}"
+  loop_control:
+    label: "{{ item.name }}"
+  become: true
+  when: ufw_active | bool
+
+- name: Apply UFW allow rules per bridge (outgoing on bridge iface)
+  community.general.ufw:
+    rule: allow
+    direction: out
+    interface: "{{ item.name }}"
+  loop: "{{ lxd_bridge_resolved }}"
+  loop_control:
+    label: "{{ item.name }}"
+  become: true
+  when: ufw_active | bool
+
+# `route: true` rules use interface_in / interface_out to scope the
+# forwarded traffic; the module rejects `direction:` alongside either
+# `interface_in` or `interface_out` ("parameters are mutually
+# exclusive: direction|interface_in"). The earlier form set
+# `direction: routed` to mirror the CLI grammar (`ufw route allow in
+# on …`), but the module already infers the routed-rule shape from
+# `route: true`, so direction has to be omitted here.
+- name: Apply UFW route allow rules per bridge (forwarded in)
+  community.general.ufw:
+    rule: allow
+    route: true
+    interface_in: "{{ item.name }}"
+  loop: "{{ lxd_bridge_resolved }}"
+  loop_control:
+    label: "{{ item.name }}"
+  become: true
+  when: ufw_active | bool
+
+- name: Apply UFW route allow rules per bridge (forwarded out)
+  community.general.ufw:
+    rule: allow
+    route: true
+    interface_out: "{{ item.name }}"
+  loop: "{{ lxd_bridge_resolved }}"
+  loop_control:
+    label: "{{ item.name }}"
+  become: true
+  when: ufw_active | bool
+
+- name: Detect bare nftables when UFW is not active
+  ansible.builtin.command: nft list ruleset
+  register: lxd_bridge_nft_ruleset
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  become: true
+  when: not (ufw_active | bool)
+
+- name: Warn when UFW is off but a non-empty nftables ruleset is loaded
+  ansible.builtin.debug:
+    msg: >-
+      UFW reports `Status: inactive` (genuinely off — the activity
+      check parses `ufw status`, not the systemd unit), but a
+      non-empty nftables ruleset is loaded
+      ({{ lxd_bridge_nft_ruleset.stdout_lines | length }} lines).
+      Bridge traffic on
+      {{ lxd_bridge_resolved | map(attribute='name') | join(', ') }}
+      may be filtered by host nftables rules that substrate does not
+      manage. If LXC connectivity breaks after this run, audit
+      `nft list ruleset` manually.
+  when:
+    - not (ufw_active | bool)
+    - lxd_bridge_nft_ruleset is defined
+    - lxd_bridge_nft_ruleset.rc == 0
+    - (lxd_bridge_nft_ruleset.stdout_lines | length) > 2

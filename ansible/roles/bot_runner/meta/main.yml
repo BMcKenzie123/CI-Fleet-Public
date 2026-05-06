@@ -1,0 +1,24 @@
+---
+galaxy_info:
+  role_name: bot_runner
+  author: ci-fleet
+  description: >-
+    Provision a single bot LXC slot on the bots tenant. Substrate-only:
+    creates the LXC, mounts per-bot host state, installs node_exporter.
+    Does NOT install bot software (deployed separately by the
+    autobot-fork-of-fork repo against the slots this role creates).
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+  galaxy_tags:
+    - lxd
+    - bots
+
+# node_exporter is invoked inline via include_role at the end of
+# tasks/main.yml (per-bot include with target_container set), not as
+# a meta dependency — meta deps run before this role's tasks, so the
+# LXC wouldn't exist yet for node_exporter to install into.
+dependencies: []

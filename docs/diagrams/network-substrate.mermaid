@@ -1,0 +1,53 @@
+%% app-1 network substrate: bridges, host firewall, and the workloads
+%% they carry. See ARCHITECTURE.md and ADR-0010 / ADR-0011.
+flowchart LR
+    GH[("GitHub<br/>org + Actions API")]
+
+    subgraph app1["app-1 (i9-9900K, 128 GB)"]
+        direction TB
+
+        subgraph cibridge["lxdbr-ci (10.50.0.0/24, substrate-managed)"]
+            direction TB
+            HELPER["auth-helper LXC<br/>profile: default + auth-helper<br/>10.50.0.5:8080"]
+            CACHE["turbo-cache LXC<br/>10.50.0.20:3000"]
+
+            subgraph runners["runner LXCs (Phase 3, ephemeral)"]
+                direction LR
+                R1["ci-light<br/>profile: default + ci-light"]
+                R2["ci-heavy<br/>profile: default + ci-heavy"]
+            end
+        end
+
+        subgraph other["pre-existing, NOT substrate-managed"]
+            direction LR
+            WG["walled-garden LXC<br/>(separate project)"]
+            LXDBR0["lxdbr0 (default)"]
+        end
+
+        UFW["UFW (allow in/out + route in/out<br/>per substrate-declared bridge)"]
+        NFT["nftables (Phase 5: cross-bridge isolation)"]
+        OBS["Prometheus + Grafana"]
+    end
+
+    DEV[("Developers / PRs")] -- "push, PR" --> GH
+    GH -- "workflow_job" --> HELPER
+
+    R1 & R2 -- "POST /registration-token" --> HELPER
+    HELPER -- "JWT → install token<br/>→ registration token" --> GH
+    R1 & R2 -- "register, run 1 job, exit" --> GH
+    R1 & R2 -- "remote cache" --> CACHE
+
+    runners -- "metrics" --> OBS
+    HELPER -- "metrics" --> OBS
+    CACHE -- "metrics" --> OBS
+
+    cibridge -. "egress allowed via NAT (UFW route allow)" .-> Internet[("Internet")]
+    cibridge -. "DROP (Phase 5 nftables_ci)" .-> PROD[("prod 10.0.0.0/24<br/>Postgres @ 10.0.0.2<br/>host mgmt IPs")]
+
+    UFW -.- cibridge
+    NFT -.- cibridge
+
+    classDef drop stroke:#c33,stroke-dasharray:4 4,color:#c33
+    classDef pre stroke:#888,stroke-dasharray:2 2,color:#666
+    class PROD drop
+    class WG,LXDBR0 pre

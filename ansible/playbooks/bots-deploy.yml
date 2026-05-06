@@ -1,0 +1,42 @@
+---
+# Provision the bot-deploy runner pool (Phase 8x, ADR-0030).
+#
+# Iterates the deploy tenant's runners list and applies the
+# github_runner role per slot. Same pattern as runners.yml does
+# for the ci tenant. Independent of runners.yml — both consume
+# the same substrate roles but iterate disjoint instance lists.
+#
+# The runner registers org-wide via auth-helper (existing flow)
+# and advertises label `bot-deploy` so autobot-fork-of-fork's
+# workflow_dispatch routes only matching jobs here. The runner
+# LXC has ansible + openssh-client installed via the role's
+# runner_extra_packages var so it can apply autobot-fork-of-fork's
+# playbooks against bot LXCs over SSH (cross-tenant allow declared
+# in PR-A).
+#
+# Bring-up order:
+#   1. lxd-substrate.yml must have been applied at least once
+#      (deploy tenant declared, bot-deploy profile created,
+#      lxdbr-deploy bridge up, nftables cross-tenant rules in).
+#   2. observability.yml's auth-helper deployment must be running
+#      (the runner fetches registration tokens from it on first
+#      boot via lifecycle.sh).
+#   3. This playbook then applies github_runner per declared
+#      runner in the deploy tenant.
+- name: Provision bot-deploy runner pool
+  hosts: app1
+  connection: local
+  become: true
+  tags: [bot-deploy, phase-8x]
+  tasks:
+    - name: Apply github_runner role per declared bot-deploy runner
+      ansible.builtin.include_role:
+        name: github_runner
+      vars:
+        runner_name: "{{ item.name }}"
+        runner_profile: "{{ item.profile }}"
+        runner_labels: "{{ item.labels }}"
+        runner_extra_packages: "{{ item.extra_packages | default([]) }}"
+      loop: "{{ deploy_runners }}"
+      loop_control:
+        label: "{{ item.name }}"

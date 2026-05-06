@@ -1,0 +1,332 @@
+---
+# Provision one bot LXC slot.
+#
+# Bring-up:
+#   1. Validate the substrate-declared bot-runner profile exists;
+#      fail loudly if lxd-substrate.yml hasn't been applied.
+#   2. Create the per-bot host state directory; the LXC bind-mounts
+#      it as /var/lib/bot so bot software (deployed separately) can
+#      hard-code the path.
+#   3. Ensure the bot LXC exists with substrate profiles attached
+#      plus a per-instance eth0 device override pinning the bot's
+#      static IPv4 address (DHCP on lxdbr-bots is broken — see
+#      ADR-0021's DHCP known issue) and the per-bot state device.
+#   4. Configure /etc/resolv.conf inside the LXC to point at the
+#      bridge gateway. systemd-resolved would have learned this
+#      via DHCP; with static IPs, we set it explicitly.
+#   5. Install node_exporter inside the LXC (host-side scrape).
+#
+# Re-runs are no-ops once everything is in place: the host state
+# directory is idempotent, lxd_container reconciles config/devices
+# on existing LXCs, the resolv.conf step is gated on a content
+# probe, and node_exporter has its own pinned-version idempotency.
+#
+# Out of scope (intentional):
+#   - Bot software install. The autobot-fork-of-fork repo deploys the
+#     trading agent against this slot; substrate hands off at the
+#     LXC + state-mount + node_exporter boundary.
+#   - Steam credentials, bot config, cookies. Those land on the host
+#     state directory through the autobot deployment, not here.
+#   - systemd units for the bot agent. Same — autobot owns those.
+
+- name: Fail if bot_name is not set
+  ansible.builtin.fail:
+    msg: >-
+      bot_name must be set when invoking the bot_runner role
+      (the bots.yml playbook iterates `bots` and sets this per-
+      iteration; direct invocations need to pass it explicitly).
+  when: bot_name | length == 0
+
+- name: Fail if bot_ipv4_address is not set
+  # Bot LXCs receive a static IP from the inventory's tiered
+  # allocation band (10.50.2.10-49). DHCP on lxdbr-bots does not
+  # work today (ADR-0021 known issue), so a missing address is a
+  # provisioning bug, not a "fall back to DHCP" condition — fail
+  # loudly rather than create an LXC that silently has no IPv4.
+  ansible.builtin.fail:
+    msg: >-
+      bot_ipv4_address must be set when invoking the bot_runner
+      role. The bots.yml playbook reads this from the inventory's
+      tenants.bots.bots[*].ipv4_address and passes it per-
+      iteration; direct invocations need to pass it explicitly.
+  when: bot_ipv4_address | length == 0
+
+- name: Validate substrate bot-runner profile is present
+  # Substrate (lxd-substrate.yml) must have applied at least once
+  # for the bot_profile to exist. We refuse to run if not, rather
+  # than silently relying on `default`, because a missing profile
+  # means the bot would boot without resource caps and without the
+  # lxdbr-bots attachment — a much worse failure mode than a clear
+  # "apply substrate first" message.
+  ansible.builtin.command: "lxc profile show {{ bot_profile }}"
+  changed_when: false
+  check_mode: false
+  register: _profile_show
+  failed_when: _profile_show.rc != 0
+
+- name: Ensure host state root for the bots tenant exists
+  ansible.builtin.file:
+    path: "{{ bot_host_state_root }}"
+    state: directory
+    owner: root
+    group: root
+    # 0755: world-readable matches the host's other ci-fleet state
+    # roots (/var/lib/ci-fleet/runners, /var/lib/ci-fleet/turbo-cache).
+    # Per-bot state directories below it are also 0755 — the bot
+    # software running inside the unprivileged LXC sees this as
+    # `nobody` over the user-namespace shift, and the substrate
+    # itself never reads bot state (so no UID-mapping concerns at
+    # this level). If a future bot needs root-mapped state, the
+    # bot-runner profile gains a raw.idmap and per-bot dirs become
+    # 0700 root:root; not needed in Phase 8a.
+    mode: "0755"
+
+- name: Ensure per-bot state directory exists on the host
+  ansible.builtin.file:
+    path: "{{ bot_host_state_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure host staging root for the bots tenant exists
+  # Provisioning-only directory (deploy authorized_keys + sudoers
+  # are staged here before being pushed into the LXC). Kept off the
+  # per-bot bind-mount so /var/lib/bot inside the container stays
+  # bot-software-only.
+  ansible.builtin.file:
+    path: "{{ bot_host_staging_root }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure per-bot staging directory exists on the host
+  ansible.builtin.file:
+    path: "{{ bot_host_staging_dir }}"
+    state: directory
+    owner: root
+    group: root
+    # 0700: staged sudoers content is not a secret but the directory
+    # only ever holds provisioning material for one specific bot; no
+    # reason for any non-root reader on the host.
+    mode: "0700"
+
+- name: Ensure bot LXD container exists
+  # Substrate-declared profile (default + bot-runner) owns resource
+  # caps and the bare bridge attachment to lxdbr-bots; the per-
+  # instance eth0 device override below pins the static IP from
+  # inventory. The bot-runner profile is shared across all six
+  # bots, so the per-instance IP cannot live on the profile —
+  # see ADR-0021, "Per-instance state isn't a profile concern."
+  # The `bot_state` bind mount is the other workload-specific
+  # device; it points the LXC at the per-bot host directory under
+  # /var/lib/ci-fleet/bots/<name>/. The container does NOT mount
+  # /etc/ci-fleet/gh-app.pem — only auth-helper and the runner-
+  # exporter LXCs have that privilege (see SECURITY.md). The bot
+  # tenant has no GitHub-side identity at all; auth concerns belong
+  # to the autobot deployment.
+  community.general.lxd_container:
+    name: "{{ bot_name }}"
+    state: started
+    source:
+      type: image
+      mode: pull
+      server: "{{ lxd_image_server }}"
+      protocol: "{{ lxd_image_protocol }}"
+      alias: "{{ lxd_image_alias }}"
+    profiles: "{{ bot_profiles }}"
+    devices:
+      eth0:
+        type: nic
+        nictype: bridged
+        parent: lxdbr-bots
+        ipv4.address: "{{ bot_ipv4_address }}"
+      bot_state:
+        type: disk
+        source: "{{ bot_host_state_dir }}"
+        path: "{{ bot_container_state_path }}"
+    wait_for_ipv4_addresses: true
+    timeout: 120
+
+- name: Wait for bot LXC to be exec-reachable
+  ansible.builtin.command: "lxc exec {{ bot_name }} -- true"
+  changed_when: false
+  retries: 12
+  delay: 2
+  register: _lxc_ready
+  until: _lxc_ready.rc == 0
+
+- name: Probe current /etc/resolv.conf inside bot LXC
+  # Ubuntu cloud images symlink /etc/resolv.conf to the systemd-
+  # resolved stub. Without a DHCP lease (which dnsmasq on
+  # lxdbr-bots does not provide today), systemd-resolved has no
+  # upstream resolver and DNS lookups inside the LXC fail. We
+  # bypass that by writing /etc/resolv.conf directly to the
+  # bridge gateway address — the same value DHCP would have
+  # supplied. Probe first so the apply step is a no-op when the
+  # file already matches.
+  ansible.builtin.command: "lxc exec {{ bot_name }} -- cat /etc/resolv.conf"
+  register: _bot_resolv_current
+  changed_when: false
+  check_mode: false
+  failed_when: false
+
+- name: Configure DNS resolver inside bot LXC (bridge gateway)
+  # Replace any existing symlink (Ubuntu cloud images point
+  # /etc/resolv.conf at /run/systemd/resolve/stub-resolv.conf) with
+  # a plain file naming the bridge gateway as the sole resolver.
+  # rm -f drops the symlink before printf creates the regular
+  # file; otherwise the redirect would follow the symlink and
+  # write into systemd-resolved's stub directory. Idempotency is
+  # gated on the probe above, so re-runs report 0 changed.
+  ansible.builtin.command: >-
+    lxc exec {{ bot_name }} -- bash -c
+    "rm -f /etc/resolv.conf &&
+     printf 'nameserver %s\n' '{{ bot_dns_resolver }}' > /etc/resolv.conf &&
+     chmod 0644 /etc/resolv.conf"
+  when: >-
+    (_bot_resolv_current.stdout | default('') | trim)
+    != ('nameserver ' + bot_dns_resolver)
+  changed_when: true
+
+- name: Install node_exporter inside the bot LXC (Phase 7)
+  # Same in-LXC pinned-binary install as runner LXCs. Each bot LXC's
+  # node_exporter binds 0.0.0.0:9100 and is scraped by the host
+  # Prometheus via prometheus_targets's bot-tenant block. The
+  # cross-tenant default-deny in the nftables role keeps this port
+  # unreachable from a CI runner; the host scrapes from its own
+  # network namespace, which is unaffected.
+  ansible.builtin.include_role:
+    name: node_exporter
+  vars:
+    node_exporter_target_container: "{{ bot_name }}"
+
+- name: Install openssh-server inside bot LXC
+  # Gate is intentionally on both "package installed" AND "ssh
+  # enabled and active". A base image (or a hardening step) can
+  # leave openssh-server installed but the unit disabled/stopped;
+  # gating on the package alone would short-circuit and skip the
+  # enable step, leaving the bot silently unreachable on TCP/22.
+  ansible.builtin.command: >-
+    lxc exec {{ bot_name }} -- bash -c '
+      set -e
+      pkg_ok=0
+      if dpkg-query -W -f="${Status}" openssh-server 2>/dev/null \
+          | grep -q "install ok installed"; then
+        pkg_ok=1
+      fi
+      svc_ok=0
+      if systemctl is-enabled ssh >/dev/null 2>&1 \
+          && systemctl is-active ssh >/dev/null 2>&1; then
+        svc_ok=1
+      fi
+      if [ "$pkg_ok" = 1 ] && [ "$svc_ok" = 1 ]; then
+        echo OK
+        exit 0
+      fi
+      if [ "$pkg_ok" != 1 ]; then
+        apt-get update -y
+        DEBIAN_FRONTEND=noninteractive apt-get install -y openssh-server
+      fi
+      systemctl enable --now ssh
+      echo CHANGED
+    '
+  register: _bot_sshd_install
+  changed_when: "'CHANGED' in _bot_sshd_install.stdout"
+
+- name: Create deploy system user inside bot LXC
+  ansible.builtin.command: >-
+    lxc exec {{ bot_name }} -- bash -c '
+      if id -u {{ bot_deploy_user }} >/dev/null 2>&1; then
+        echo OK
+        exit 0
+      fi
+      useradd --system --create-home --home-dir /home/{{ bot_deploy_user }} \
+              --shell /bin/bash {{ bot_deploy_user }}
+      echo CHANGED
+    '
+  register: _bot_deploy_user_create
+  changed_when: "'CHANGED' in _bot_deploy_user_create.stdout"
+
+- name: Ensure deploy user .ssh directory exists
+  ansible.builtin.command: >-
+    lxc exec {{ bot_name }} -- install -d
+    -o {{ bot_deploy_user }} -g {{ bot_deploy_user }} -m 0700
+    /home/{{ bot_deploy_user }}/.ssh
+  changed_when: false
+
+- name: Stage authorized_keys file on host
+  # Write to a deterministic host path with proper YAML/Jinja
+  # escaping. Going through ansible.builtin.copy gives us proper
+  # value handling, idempotency, and check-mode support — none of
+  # which the previous bash-heredoc approach provided. Single
+  # quotes in the value (introduced by the older `quote` filter
+  # usage) prematurely terminated the outer bash -c '...' wrapper.
+  # Staged outside bot_host_state_dir so the per-bot bind-mount
+  # surfaced inside the LXC as /var/lib/bot stays bot-software-only.
+  # The file is intentionally NOT removed after push: keeping it
+  # lets the copy task report changed=0 on subsequent runs.
+  ansible.builtin.copy:
+    content: "{{ bot_deploy_ssh_pubkey }}\n"
+    dest: "{{ bot_host_staging_dir }}/authorized_keys.staged"
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+- name: Push authorized_keys into bot LXC
+  # md5sum-based idempotency on the container side. lxc file push
+  # handles the LXC idmap translation; chown inside the container
+  # sets deploy:deploy ownership in container UID space. Set
+  # mode=0600 explicitly so umask doesn't widen permissions.
+  ansible.builtin.shell: |
+    set -e
+    src={{ bot_host_staging_dir }}/authorized_keys.staged
+    dst=/home/{{ bot_deploy_user }}/.ssh/authorized_keys
+    have=$(lxc exec {{ bot_name }} -- bash -c "md5sum $dst 2>/dev/null | awk '{print \$1}'" || true)
+    want=$(md5sum "$src" | awk '{print $1}')
+    if [ "$have" != "$want" ]; then
+      lxc file push --mode 0600 "$src" {{ bot_name }}"$dst"
+      lxc exec {{ bot_name }} -- chown {{ bot_deploy_user }}:{{ bot_deploy_user }} "$dst"
+      echo CHANGED
+    else
+      echo OK
+    fi
+  register: _bot_authkeys_push
+  changed_when: "'CHANGED' in _bot_authkeys_push.stdout"
+
+- name: Stage deploy sudoers file on host
+  # Hard-coded body — there's nothing per-bot variable in the
+  # sudoers content beyond bot_deploy_user, so a static-ish copy
+  # works. The trailing newline is required by visudo. Same
+  # staging-dir + keep-after-push rationale as authorized_keys.
+  ansible.builtin.copy:
+    content: "{{ bot_deploy_user }} ALL=(ALL) NOPASSWD: ALL\n"
+    dest: "{{ bot_host_staging_dir }}/sudoers-deploy.staged"
+    owner: root
+    group: root
+    mode: "0440"
+
+- name: Push sudoers into bot LXC with visudo validation
+  # Validate inside the container BEFORE replacing the live
+  # /etc/sudoers.d/deploy. A bad sudoers file locks all users out
+  # of sudo on the bot LXC, which is much worse than this play
+  # failing. visudo -cf is non-mutating; it only validates.
+  # Idempotency via md5 like authorized_keys above.
+  ansible.builtin.shell: |
+    set -e
+    src={{ bot_host_staging_dir }}/sudoers-deploy.staged
+    dst=/etc/sudoers.d/{{ bot_deploy_user }}
+    have=$(lxc exec {{ bot_name }} -- bash -c "md5sum $dst 2>/dev/null | awk '{print \$1}'" || true)
+    want=$(md5sum "$src" | awk '{print $1}')
+    if [ "$have" = "$want" ]; then
+      echo OK
+      exit 0
+    fi
+    lxc file push --mode 0440 --uid 0 --gid 0 "$src" {{ bot_name }}/tmp/sudoers-deploy.candidate
+    lxc exec {{ bot_name }} -- visudo -cf /tmp/sudoers-deploy.candidate >/dev/null
+    lxc exec {{ bot_name }} -- mv /tmp/sudoers-deploy.candidate "$dst"
+    echo CHANGED
+  register: _bot_sudoers_push
+  changed_when: "'CHANGED' in _bot_sudoers_push.stdout"

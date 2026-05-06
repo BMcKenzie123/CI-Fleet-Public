@@ -1,0 +1,20 @@
+---
+galaxy_info:
+  role_name: nftables
+  author: ci-fleet
+  description: >-
+    Multi-tenant workload isolation for the ci-fleet substrate
+    (per-tenant in-tenant policy + cross-tenant default-deny).
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - jammy
+        - noble
+  galaxy_tags:
+    - networking
+    - security
+
+dependencies:
+  - role: lxd_bridge

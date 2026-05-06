@@ -1,0 +1,19 @@
+---
+galaxy_info:
+  role_name: prometheus_targets
+  author: ci-fleet
+  description: Generate the docs/observability/file_sd_targets.json handoff artifact from inventory.
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+  galaxy_tags:
+    - monitoring
+    - documentation
+
+# This role does NOT touch any Prometheus instance. It writes a single
+# JSON file inside the repo that the monitoring team consumes via
+# file_sd_configs.files. ADR-0020 explains the handoff-only scope.
+dependencies: []

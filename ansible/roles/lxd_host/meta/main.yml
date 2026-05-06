@@ -1,0 +1,17 @@
+---
+galaxy_info:
+  role_name: lxd_host
+  author: ci-fleet
+  description: Validate the LXD daemon on a host before substrate apply.
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - jammy
+        - noble
+  galaxy_tags:
+    - lxd
+    - ci
+
+dependencies: []

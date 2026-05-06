@@ -1,0 +1,53 @@
+---
+name: adr-check
+
+on:
+  pull_request:
+    paths:
+      - "docs/decisions/**"
+      - ".github/workflows/adr-check.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  format:
+    # Previous: runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, light]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate ADR filenames and required sections
+        shell: python
+        run: |
+          import os
+          import re
+          import sys
+
+          decisions = "docs/decisions"
+          required_sections = ("Context", "Decision", "Consequences", "Alternatives considered")
+          filename_re = re.compile(r"^\d{4}-[a-z0-9-]+\.md$")
+          template = "_template.md"
+
+          failures = []
+          for name in sorted(os.listdir(decisions)):
+              path = os.path.join(decisions, name)
+              if name == template or not name.endswith(".md"):
+                  continue
+              if not filename_re.match(name):
+                  failures.append(f"::error file={path}::filename must match NNNN-slug.md")
+                  continue
+              text = open(path, encoding="utf-8").read()
+              for section in required_sections:
+                  pat = re.compile(rf"^## {re.escape(section)}\s*$", re.MULTILINE)
+                  if not pat.search(text):
+                      failures.append(
+                          f"::error file={path}::missing required section: ## {section}"
+                      )
+
+          for line in failures:
+              print(line)
+          sys.exit(1 if failures else 0)

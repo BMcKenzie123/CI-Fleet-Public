@@ -1,0 +1,17 @@
+---
+galaxy_info:
+  role_name: lxd_bridge
+  author: ci-fleet
+  description: Manage LXD-managed bridges declared in inventory.
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - jammy
+        - noble
+  galaxy_tags:
+    - lxd
+    - networking
+
+dependencies: []

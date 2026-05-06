@@ -1,0 +1,11 @@
+---
+# Standalone auth-helper deploy. Reuses the same role that site.yml
+# imports, so re-running this is equivalent to
+# `ansible-playbook site.yml --tags auth-helper`.
+- name: Auth-helper service
+  hosts: app1
+  connection: local
+  become: true
+  tags: [auth-helper]
+  roles:
+    - role: github_app_auth

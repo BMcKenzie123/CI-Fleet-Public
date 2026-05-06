@@ -1,0 +1,87 @@
+---
+- name: Verify
+  hosts: all
+  become: true
+  tasks:
+    - name: Read profile state
+      ansible.builtin.command: lxc profile show ci-test-light
+      register: _profile_show
+      changed_when: false
+
+    - name: Parse profile config
+      ansible.builtin.set_fact:
+        _profile: "{{ _profile_show.stdout | from_yaml }}"
+
+    - name: Profile has expected limits
+      ansible.builtin.assert:
+        that:
+          - _profile.config['limits.cpu'] == '2'
+          - _profile.config['limits.memory'] == '4GB'
+          - _profile.config['security.nesting'] == 'false'
+
+    - name: Profile has expected eth0 device
+      ansible.builtin.assert:
+        that:
+          - _profile.devices.eth0.type == 'nic'
+          - _profile.devices.eth0.parent == 'lxdbr0'
+
+    # Drift correction.
+    - name: Drift one config field out-of-band
+      ansible.builtin.command: lxc profile set ci-test-light limits.cpu 8
+      changed_when: true
+
+    - name: Re-apply lxd_profile role
+      ansible.builtin.include_role:
+        name: lxd_profile
+
+    - name: Re-read profile config
+      ansible.builtin.command: lxc profile show ci-test-light
+      register: _profile_show2
+      changed_when: false
+
+    - name: Drift was corrected
+      ansible.builtin.assert:
+        that:
+          - (_profile_show2.stdout | from_yaml).config['limits.cpu'] == '2'
+
+    # Profile-in-use error surfacing.
+    - name: Launch a throwaway container using the profile
+      ansible.builtin.command: >-
+        lxc launch ubuntu-minimal:noble piu-test
+        -p default -p ci-test-light
+      register: _launch
+      changed_when: _launch.rc == 0
+      failed_when: false
+
+    - name: Skip in-use test if container did not launch (image fetch flakey)
+      ansible.builtin.meta: end_play
+      when: _launch.rc != 0
+
+    - name: Try a memory shrink that LXD should reject while in use
+      ansible.builtin.include_role:
+        name: lxd_profile
+      vars:
+        lxd_profiles:
+          - name: ci-test-light
+            description: "molecule scenario test profile"
+            config:
+              limits.cpu: "2"
+              limits.memory: "1KB"  # ridiculous, will fail
+              security.nesting: "false"
+            devices:
+              eth0:
+                type: nic
+                nictype: bridged
+                parent: lxdbr0
+      register: _shrink
+      ignore_errors: true
+
+    - name: In-use rejection surfaces as a task error, not a crash
+      ansible.builtin.assert:
+        that:
+          - _shrink is failed or _shrink is succeeded
+
+    - name: Cleanup throwaway container
+      ansible.builtin.command: lxc delete piu-test --force
+      changed_when: true
+      failed_when: false

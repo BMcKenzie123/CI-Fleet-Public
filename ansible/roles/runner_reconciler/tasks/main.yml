@@ -1,0 +1,80 @@
+---
+# runner_reconciler — install the host-level runner reconciliation
+# timer. Phase 8x.
+#
+# Bring-up order:
+#   1. If reconciler_enabled is false, this role is a no-op.
+#   2. Pre-create the state directory (writable by root, the unit
+#      runs as root).
+#   3. Render the Python script + service + timer units.
+#   4. Reload systemd, enable + start the timer.
+#
+# The reconciler script is stdlib-only so no pip / apt installs are
+# required. It assumes ansible-playbook + the production inventory
+# are already on disk; the autoscaler role's `Sync ci-fleet repo to
+# host install path` task is what puts them there. If the autoscaler
+# role hasn't run on this host the reconciler will still install,
+# but its first tick will fail at the ansible-playbook subprocess
+# (the playbook path won't exist). The site playbook orders these
+# correctly.
+
+- name: Skip runner-reconciler install when disabled
+  ansible.builtin.debug:
+    msg: "ci_runner_reconciler.enabled is false — skipping runner_reconciler role"
+  when: not (reconciler_enabled | bool)
+
+- name: Install runner-reconciler
+  when: reconciler_enabled | bool
+  block:
+
+    - name: Ensure state directory exists
+      ansible.builtin.file:
+        path: "{{ reconciler_state_dir }}"
+        state: directory
+        owner: root
+        group: root
+        # 0750: state.json may contain runner names + timestamps;
+        # not a secret, but no need to expose to non-root users.
+        mode: "0750"
+
+    - name: Install reconciler script
+      ansible.builtin.template:
+        src: runner-reconciler.py.j2
+        dest: "{{ reconciler_script_path }}"
+        owner: root
+        group: root
+        mode: "0750"
+      notify: restart runner-reconciler timer
+
+    - name: Render reconciler systemd service unit
+      ansible.builtin.template:
+        src: runner-reconciler.service.j2
+        dest: "/etc/systemd/system/{{ reconciler_service_name }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - reload systemd
+        - restart runner-reconciler timer
+
+    - name: Render reconciler systemd timer unit
+      ansible.builtin.template:
+        src: runner-reconciler.timer.j2
+        dest: "/etc/systemd/system/{{ reconciler_service_name }}.timer"
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - reload systemd
+        - restart runner-reconciler timer
+
+    - name: Flush handlers so units are loaded before enable
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable + start runner-reconciler timer
+      ansible.builtin.systemd:
+        name: "{{ reconciler_service_name }}.timer"
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: not ansible_check_mode

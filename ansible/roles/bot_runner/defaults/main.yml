@@ -1,0 +1,82 @@
+---
+# bot_runner — provision a single bot LXC slot.
+#
+# Phase 8a (substrate-only): the role creates the LXC, attaches the
+# substrate-declared `bot-runner` profile, mounts the per-bot host
+# state directory at /var/lib/bot inside the container, and installs
+# node_exporter for host-side scraping. Bot software (the actual
+# trading agent) is deployed by the autobot-fork-of-fork repo
+# against this slot — substrate stops at the LXC boundary and does
+# NOT install bot dependencies, secrets, or systemd units for the
+# bot agent itself.
+
+# Per-bot identity. Caller MUST set bot_name (the bots.yml playbook
+# iterates `bots` and sets this per-iteration). The name is the LXC
+# name, the bind-mount path component on the host, and the
+# bot-software-side identity all at once.
+bot_name: ""
+
+# Per-bot static IPv4 address on lxdbr-bots. Caller MUST set this
+# (the bots.yml playbook reads it from the inventory's
+# `tenants.bots.bots[*].ipv4_address` and forwards it per-iteration).
+# Static rather than DHCP because dnsmasq on lxdbr-bots does not
+# respond to DHCP requests today — full bridge teardown + recreate
+# did not fix it; identical config to lxdbr-runners works there.
+# Documented in ADR-0021 ("Tenant IP allocation strategy" and the
+# DHCP known issue). The role applies this as an instance-level
+# eth0 device override on container creation.
+bot_ipv4_address: ""
+
+# Bot-bridge gateway address used as the LXC's DNS resolver. Static
+# IPs do not pick up the bridge's dnsmasq via DHCP, so the role
+# writes /etc/resolv.conf inside the LXC pointing at the gateway —
+# the same address systemd-resolved would have learned via DHCP if
+# DHCP were working. Derived from the lxdbr-bots ipv4_address in
+# inventory; if the bridge is renumbered, update here too.
+bot_dns_resolver: "10.50.2.1"
+
+# LXD profiles applied to the bot container. The substrate-declared
+# `bot-runner` profile owns CPU/RAM caps, nesting=false, and the
+# eth0 bridge attachment to lxdbr-bots; we tack it onto `default`
+# (the LXD daemon catch-all). The bot LXC does NOT receive the
+# auth-helper or ci-* profiles — bot tenancy is fully isolated from
+# the CI tenant by the cross-tenant default-deny rules in the
+# nftables role.
+bot_profile: bot-runner
+bot_profiles: "{{ ['default', bot_profile] }}"
+
+# Host-side state directory. /var/lib/ci-fleet/bots/<name>/ is owned
+# by root on the host and bind-mounted into the LXC at the path
+# below. Per-bot state (Steam session caches, inventory snapshots,
+# whatever the bot software writes) lives here so a recreated LXC
+# keeps state across restarts. The mount source is per-bot (one
+# directory per LXC); the in-container path is shared so bot
+# software can hard-code it.
+bot_host_state_root: /var/lib/ci-fleet/bots
+bot_host_state_dir: "{{ bot_host_state_root }}/{{ bot_name }}"
+bot_container_state_path: /var/lib/bot
+
+# Host-side staging directory for files we push into the bot LXC
+# (deploy authorized_keys, sudoers fragment). Deliberately OUTSIDE
+# bot_host_state_dir so the per-bot bind-mount surfaced inside the
+# container as /var/lib/bot stays free of provisioning artifacts;
+# bot software writes its own state there. Files staged here are
+# kept across runs so the `copy` tasks remain idempotent — deleting
+# them after each push would force recreate every run and break
+# changed=0 reporting.
+bot_host_staging_root: /var/lib/ci-fleet/bot-runner-staging
+bot_host_staging_dir: "{{ bot_host_staging_root }}/{{ bot_name }}"
+
+# Base image source — match the runner LXCs so the image cache is
+# shared on the LXD host (no separate image fetch for bots).
+lxd_image_server: "https://cloud-images.ubuntu.com/releases"
+lxd_image_protocol: "simplestreams"
+lxd_image_alias: "noble"
+
+# bot-deploy SSH access. The deploy tenant's runner LXC connects to
+# each bot via SSH (10.50.3.10 → 10.50.2.10..15:22) to apply Ansible
+# from autobot-fork-of-fork. The `deploy` user inside each bot LXC
+# is the connection target; sudoers lets it become tf2bot for
+# app-level tasks. ADR-0030 covers the cross-tenant model.
+bot_deploy_user: deploy
+bot_deploy_ssh_pubkey: "{{ vault_bot_deploy_ssh_pubkey }}"

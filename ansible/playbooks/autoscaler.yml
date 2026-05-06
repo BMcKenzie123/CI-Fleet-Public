@@ -1,0 +1,21 @@
+---
+# Deploy the ci-fleet light-runner autoscaler (Phase 8b).
+#
+# This playbook installs a host-level systemd service on app-1 that
+# scales the ci-light runner pool between watermarks declared in
+# tenants.ci.autoscaler. ADR-0025 is the host-vs-LXC placement
+# decision; ADR-0022 is the watermark model.
+#
+# The autoscaler reads the runner-state signal directly from
+# github-runner-exporter (ADR-0023), so observability.yml's
+# Phase 7 deployment is a hard prerequisite. Existing static
+# runners (runner-light-01..04) are untouched by this playbook
+# and protected from scale-down by the role's static_range.
+
+- name: Deploy ci-fleet light-runner autoscaler
+  hosts: app1
+  connection: local
+  become: true
+  tags: [autoscaler, phase-8b]
+  roles:
+    - role: autoscaler

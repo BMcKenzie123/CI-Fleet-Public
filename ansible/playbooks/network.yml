@@ -1,0 +1,8 @@
+---
+- name: CI bridge + firewall isolation
+  hosts: ci_hosts
+  become: true
+  tags: [network]
+  roles:
+    - role: lxd_bridge
+    - role: nftables

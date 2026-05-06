@@ -1,0 +1,66 @@
+[
+  {
+    "targets": ["10.50.0.5:8080"],
+    "labels": {
+      "job": "ci-fleet",
+      "service": "auth-helper",
+      "tenant": "ci",
+      "ci_fleet_role": "auth"
+    }
+  },
+  {
+    "targets": ["10.50.0.6:9200"],
+    "labels": {
+      "job": "ci-fleet",
+      "service": "github-runner-exporter",
+      "tenant": "ci",
+      "ci_fleet_role": "exporter"
+    }
+  },
+  {
+    "targets": ["10.50.0.20:9113"],
+    "labels": {
+      "job": "ci-fleet",
+      "service": "turbo-cache",
+      "tenant": "ci",
+      "ci_fleet_role": "cache"
+    }
+  },
+  {
+    "targets": ["127.0.0.1:9303"],
+    "labels": {
+      "job": "ci-fleet",
+      "service": "ci-fleet-autoscaler",
+      "tenant": "ci",
+      "ci_fleet_role": "autoscaler"
+    }
+  },
+  {
+    "targets": [
+      "10.50.0.5:9100",
+      "10.50.0.6:9100",
+      "10.50.0.20:9100"
+    ],
+    "labels": {
+      "job": "ci-fleet-node",
+      "tenant": "ci",
+      "ci_fleet_group": "services"
+    }
+  },
+  {
+    "targets": [],
+    "labels": {
+      "job": "ci-fleet-node",
+      "tenant": "ci",
+      "ci_fleet_group": "runners"
+    }
+  },
+  {
+    "targets": [],
+    "labels": {
+      "job": "ci-fleet-node",
+      "tenant": "bots",
+      "ci_fleet_group": "bots"
+    }
+  }
+]

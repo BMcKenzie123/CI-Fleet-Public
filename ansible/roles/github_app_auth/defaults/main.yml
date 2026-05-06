@@ -1,0 +1,52 @@
+---
+# Container layout.
+auth_helper_container: auth-helper
+auth_helper_listen_address: "{{ auth_helper_ip }}"
+auth_helper_listen_port: "{{ auth_helper_port }}"
+
+# Base image source. Default is Canonical's official simplestreams remote
+# (the `ubuntu:` remote in `lxc remote list`), which publishes LTS images
+# under codename aliases. `noble` is the 24.04 LTS alias.
+# Phase 2 can override these per-profile (e.g. for arm64 or non-LTS images).
+lxd_image_server: "https://cloud-images.ubuntu.com/releases"
+lxd_image_protocol: "simplestreams"
+lxd_image_alias: "noble"
+
+# LXD profiles applied to the auth-helper container. The `auth-helper`
+# profile is substrate-declared (group_vars/lxd_hosts/tenants.yml)
+# and owns the bridge attachment, raw.idmap, and App key bind-mount.
+auth_helper_profiles: ["default", "auth-helper"]
+
+# Bridge attachment is encoded by the auth-helper substrate profile.
+# These two values stay here only because Phase 1 config keys
+# elsewhere (vars.yml, observability targets, runbook examples) still
+# read them; treat them as informational, not authoritative.
+auth_helper_bridge: "{{ ci_bridge_name | default('lxdbr-ci') }}"
+auth_helper_subnet_prefixlen: 24
+
+# Host paths.
+auth_helper_host_key_path: /etc/ci-fleet/gh-app.pem
+auth_helper_host_state_dir: /var/lib/ci-fleet/auth-helper
+
+# In-container paths.
+auth_helper_container_key_path: /app/keys/gh-app.pem
+
+# Local source for the image build (built inside the LXC by docker, which
+# reads this directory via an LXC bind mount at /opt/auth-helper-src).
+auth_helper_source_dir: "{{ playbook_dir }}/../../auth-helper"
+
+# Image tag inside the container.
+auth_helper_image_tag: "ci-fleet/auth-helper:local"
+
+# Health check.
+auth_helper_health_url: "http://{{ auth_helper_listen_address }}:{{ auth_helper_listen_port }}/healthz"
+auth_helper_health_retries: 12
+auth_helper_health_delay: 5
+
+# Required runtime config — typically supplied via vault.yml + vars.yml:
+#   auth_helper_app_id           = github_app_id
+#   auth_helper_installation_id  = github_installation_id
+#   auth_helper_org_name         = github_org_name
+auth_helper_app_id: "{{ github_app_id }}"
+auth_helper_installation_id: "{{ github_installation_id }}"
+auth_helper_org_name: "{{ github_org_name }}"

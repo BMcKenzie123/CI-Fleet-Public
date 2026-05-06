@@ -1,0 +1,7 @@
+---
+- name: First-time host preparation
+  hosts: ci_hosts
+  become: true
+  tags: [bootstrap]
+  roles:
+    - role: lxd_host

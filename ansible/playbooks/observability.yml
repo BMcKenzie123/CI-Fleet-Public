@@ -1,0 +1,56 @@
+---
+# Observability instrumentation for ci-fleet (Phase 7).
+#
+# This playbook is the entry point for the Phase 7 build:
+#   1. Deploy the github-runner-exporter LXC + service.
+#   2. Reconcile the host-path node_exporter (cleanup-only by default).
+#   3. Regenerate the docs/observability/file_sd_targets.json
+#      handoff artifact from current inventory + lxc state.
+#
+# node_exporter inside each workload LXC and the auth-helper /metrics
+# endpoint are wired up by the workload roles themselves
+# (github_app_auth, github_actions_exporter, turbo_cache,
+# github_runner each include_role: node_exporter at the end). Running
+# site.yml gets you the full surface; this playbook is for
+# observability-only re-applies and for picking up runner IP changes.
+#
+# Host metrics are NOT in ci-fleet's scope: the integration team's
+# existing host monitoring already runs a node_exporter on app-1:9100
+# (deploying ours collides on that port). The host play below
+# defaults to opt-in via node_exporter_install_on_host=false, which
+# also cleans up any apt package a prior over-reaching run installed.
+#
+# This playbook does NOT touch Prometheus, AlertManager, or Grafana —
+# Phase 7 is handoff-only (ADR-0020). The monitoring team picks up
+# the rendered docs/observability/* artifacts and integrates them on
+# their side.
+
+- name: Deploy github-runner-exporter
+  hosts: ci_hosts
+  become: true
+  tags: [observability, runner-exporter]
+  roles:
+    - role: github_actions_exporter
+
+- name: Reconcile node_exporter on the host (cleanup-only by default)
+  hosts: ci_hosts
+  become: true
+  tags: [observability, host-node-exporter]
+  tasks:
+    # node_exporter_install_on_host defaults to false in the role.
+    # We deliberately do not override it here: the integration team's
+    # existing host node_exporter owns app-1:9100, and this play
+    # exists so the role can purge any apt package a prior run left
+    # behind in a port-collision-failed state.
+    - name: Apply node_exporter role with target=_host
+      ansible.builtin.include_role:
+        name: node_exporter
+      vars:
+        node_exporter_target_container: "_host"
+
+- name: Regenerate file_sd_targets.json handoff artifact
+  hosts: ci_hosts
+  become: true
+  tags: [observability, prometheus-targets]
+  roles:
+    - role: prometheus_targets

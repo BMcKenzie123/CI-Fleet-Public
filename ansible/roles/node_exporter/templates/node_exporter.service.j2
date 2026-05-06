@@ -1,0 +1,32 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Prometheus node_exporter (ci-fleet, in-LXC binary install)
+Documentation=https://github.com/prometheus/node_exporter
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ node_exporter_user }}
+Group={{ node_exporter_user }}
+ExecStart={{ node_exporter_install_dir }}/node_exporter \
+    --web.listen-address={{ node_exporter_listen_addr }}:{{ node_exporter_listen_port }}
+
+# Restart on failure but don't hammer if the binary is repeatedly
+# crashing — a 5s gap matches the github-runner unit's pacing.
+Restart=on-failure
+RestartSec=5s
+
+# Hardening: read-only / no privilege escalation / no new namespaces.
+# The exporter only needs to read /proc and /sys; nothing else.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

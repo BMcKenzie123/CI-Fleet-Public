@@ -1,0 +1,226 @@
+---
+# Deploy auth-helper into its own LXD container on lxdbr-ci.
+#
+# Bring-up order:
+#   1. Validate prerequisites (key on host, required vars present).
+#   2. Ensure the LXD container exists; substrate-declared profiles
+#      (default + auth-helper) own the bridge attachment, raw.idmap,
+#      and the App key bind-mount. Substrate must have applied first.
+#   3. Bind-mount the auth-helper source tree (workload-specific) into
+#      the container.
+#   4. Install Docker inside the container.
+#   5. Build the auth-helper image from the bind-mounted source.
+#   6. Run the image with env vars from vault + vars.
+#   7. Drop a host-level systemd unit that restarts the LXC on failure.
+#   8. Poll /healthz until it returns 200 (fail the play if it doesn't).
+
+- name: Validate App private key is present on host
+  ansible.builtin.stat:
+    path: "{{ auth_helper_host_key_path }}"
+  register: auth_helper_key_stat
+
+- name: Fail if App private key missing
+  ansible.builtin.fail:
+    msg: >-
+      GitHub App private key not found at {{ auth_helper_host_key_path }}.
+      Place it there with mode 0600 owned by root before running this role.
+  when: not auth_helper_key_stat.stat.exists
+
+- name: Fail if required GitHub App config missing
+  ansible.builtin.fail:
+    msg: >-
+      github_app_id, github_installation_id, and github_org_name must
+      all be defined (typically via vault.yml + vars.yml).
+  when: >-
+    auth_helper_app_id | default('') == '' or
+    auth_helper_installation_id | default('') == '' or
+    auth_helper_org_name | default('') == ''
+
+- name: Ensure host state directory exists
+  ansible.builtin.file:
+    path: "{{ auth_helper_host_state_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Ensure auth-helper LXD container exists
+  # Substrate-declared profiles own the bridge attachment, raw.idmap,
+  # and the host App key bind-mount. This role only declares the
+  # workload-specific source bind-mount (operator's repo checkout,
+  # which is not shared substrate state). See ADR-0010.
+  community.general.lxd_container:
+    name: "{{ auth_helper_container }}"
+    state: started
+    source:
+      type: image
+      mode: pull
+      server: "{{ lxd_image_server }}"
+      protocol: "{{ lxd_image_protocol }}"
+      alias: "{{ lxd_image_alias }}"
+    profiles: "{{ auth_helper_profiles }}"
+    devices:
+      authsrc:
+        type: disk
+        source: "{{ auth_helper_source_dir }}"
+        path: /opt/auth-helper-src
+        readonly: "true"
+    wait_for_ipv4_addresses: true
+    timeout: 120
+
+- name: Wait for container to be exec-reachable
+  ansible.builtin.command: lxc exec {{ auth_helper_container }} -- true
+  changed_when: false
+  retries: 12
+  delay: 2
+  register: _lxc_ready
+  until: _lxc_ready.rc == 0
+
+- name: Install Docker inside the container
+  ansible.builtin.shell: |
+    lxc exec {{ auth_helper_container }} -- bash -c '
+      set -e
+      if command -v docker >/dev/null 2>&1; then
+        echo ALREADY_INSTALLED
+        exit 0
+      fi
+      apt-get update -y
+      DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        ca-certificates curl gnupg
+      install -m 0755 -d /etc/apt/keyrings
+      curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+        | gpg --batch --no-tty --dearmor \
+        > /etc/apt/keyrings/docker.gpg
+      chmod a+r /etc/apt/keyrings/docker.gpg
+      . /etc/os-release
+      arch=$(dpkg --print-architecture)
+      printf "deb [arch=%s signed-by=/etc/apt/keyrings/docker.gpg] %s %s stable\n" \
+        "$arch" "https://download.docker.com/linux/ubuntu" "$VERSION_CODENAME" \
+        > /etc/apt/sources.list.d/docker.list
+      apt-get update -y
+      DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        docker-ce docker-ce-cli containerd.io
+      systemctl enable --now docker
+    '
+  args:
+    executable: /bin/bash
+  register: _docker_install
+  changed_when: "'ALREADY_INSTALLED' not in _docker_install.stdout"
+
+- name: Ensure auth-helper source is readable across LXC user namespace
+  # Source files are in the public ci-fleet repo. World-read is
+  # required because LXD user-namespacing maps the operator UID to
+  # nobody:nogroup inside the auth-helper LXC, and Docker BuildKit
+  # needs to read the bind-mounted source. The actual secret
+  # (/etc/ci-fleet/gh-app.pem) is unaffected — it stays root:root
+  # 0600 on the host and is reachable inside the LXC via the
+  # existing raw.idmap "both 0 0" (root-to-root mapping).
+  ansible.builtin.file:
+    path: "{{ auth_helper_source_dir }}"
+    mode: u=rwX,g=rX,o=rX
+    recurse: true
+
+- name: Build auth-helper image inside the container
+  ansible.builtin.command: >-
+    lxc exec {{ auth_helper_container }} --
+    docker build -t {{ auth_helper_image_tag }} /opt/auth-helper-src
+  register: _build
+  changed_when: true
+
+- name: Stop existing auth-helper docker container if present
+  ansible.builtin.command: >-
+    lxc exec {{ auth_helper_container }} --
+    docker rm -f auth-helper
+  register: _rm
+  changed_when: _rm.rc == 0
+  failed_when: false
+
+- name: Run auth-helper docker container
+  ansible.builtin.command: >-
+    lxc exec {{ auth_helper_container }} --
+    docker run -d --name auth-helper --restart unless-stopped
+    -p {{ auth_helper_listen_port }}:8080
+    -e APP_ID={{ auth_helper_app_id }}
+    -e INSTALLATION_ID={{ auth_helper_installation_id }}
+    -e ORG_NAME={{ auth_helper_org_name }}
+    -v {{ auth_helper_container_key_path }}:/app/keys/gh-app.pem:ro
+    {{ auth_helper_image_tag }}
+  changed_when: true
+
+- name: Install host systemd unit that restarts the LXC on failure
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ci-fleet-auth-helper.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=ci-fleet auth-helper LXC supervisor
+      Requires=lxd.service
+      After=lxd.service network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/bin/lxc start {{ auth_helper_container }}
+      ExecStop=/usr/bin/lxc stop {{ auth_helper_container }}
+      Restart=on-failure
+      RestartSec=10s
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: reload systemd
+
+- name: Enable host systemd unit
+  # Skipped under --check: the unit file is only simulated in check mode,
+  # so systemctl can't find it on disk and the enable would fail. The
+  # task is idempotent on real runs (enabled: true is a no-op when already
+  # enabled), so gating on check-mode here costs nothing.
+  ansible.builtin.systemd:
+    name: ci-fleet-auth-helper.service
+    enabled: true
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Wait for auth chain to be ready (/healthz reports installation_valid)
+  # The helper warms up the JWT → installation token exchange at startup,
+  # so installation_valid flips true once GitHub has accepted the App key.
+  # Gating on this (rather than just HTTP 200) catches bad key permissions,
+  # invalid IDs, or App permissions misconfiguration before reporting the
+  # deploy successful.
+  ansible.builtin.uri:
+    url: "{{ auth_helper_health_url }}"
+    status_code: 200
+    return_content: true
+  register: _health
+  retries: "{{ auth_helper_health_retries }}"
+  delay: "{{ auth_helper_health_delay }}"
+  until:
+    - _health.status == 200
+    - (_health.json | default({})).installation_valid | default(false)
+
+- name: Verify a registration token can actually be minted
+  # Belt-and-suspenders: even with installation_valid=true, the
+  # /registration-token call can still fail (e.g. App permissions
+  # missing the org-runners scope). One real end-to-end call before we
+  # declare success.
+  ansible.builtin.uri:
+    url: "http://{{ auth_helper_listen_address }}:{{ auth_helper_listen_port }}/registration-token"
+    method: POST
+    body_format: json
+    body:
+      runner_group: "{{ github_runner_group | default('default') }}"
+    status_code: 200
+    return_content: true
+  register: _reg_token
+  failed_when:
+    - _reg_token.status != 200 or
+      _reg_token.json.token | default('') == ''
+  no_log: true
+
+- name: Install node_exporter inside the auth-helper LXC (Phase 7)
+  ansible.builtin.include_role:
+    name: node_exporter
+  vars:
+    node_exporter_target_container: "{{ auth_helper_container }}"

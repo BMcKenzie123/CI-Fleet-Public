@@ -1,0 +1,51 @@
+---
+# Fleet stress test. Dispatches 6 independent jobs at once: 4 against
+# the light pool, 2 against the heavy pool. With the default fleet
+# (4 light + 2 heavy = 6 runners) every job should land on its own
+# runner and run in parallel, so total wall-clock time is ~30s — the
+# length of the per-job sleep, not 6× it.
+#
+# This is the load test that proves the fleet behaves as a fleet: if
+# any job sits queued waiting for a free runner of the right class,
+# either the fleet is undersized for its declared shape, a runner is
+# stuck, or labels are mismatched. Inspect with scripts/runner-status.sh
+# or scripts/fleet-summary.sh while the run is in flight.
+#
+# Manual trigger only — this exists to be run on demand against a freshly
+# deployed fleet, not on every commit.
+name: Fleet stress test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  light-1:
+    # Previous: runs-on: [self-hosted, app1, light]
+    runs-on: [self-hosted, linux, light]
+    steps:
+      - run: echo "light-1 on $(hostname)"; sleep 30
+  light-2:
+    # Previous: runs-on: [self-hosted, app1, light]
+    runs-on: [self-hosted, linux, light]
+    steps:
+      - run: echo "light-2 on $(hostname)"; sleep 30
+  light-3:
+    # Previous: runs-on: [self-hosted, app1, light]
+    runs-on: [self-hosted, linux, light]
+    steps:
+      - run: echo "light-3 on $(hostname)"; sleep 30
+  light-4:
+    # Previous: runs-on: [self-hosted, app1, light]
+    runs-on: [self-hosted, linux, light]
+    steps:
+      - run: echo "light-4 on $(hostname)"; sleep 30
+  heavy-1:
+    # Previous: runs-on: [self-hosted, app1, heavy]
+    runs-on: [self-hosted, linux, heavy]
+    steps:
+      - run: echo "heavy-1 on $(hostname)"; sleep 30
+  heavy-2:
+    # Previous: runs-on: [self-hosted, app1, heavy]
+    runs-on: [self-hosted, linux, heavy]
+    steps:
+      - run: echo "heavy-2 on $(hostname)"; sleep 30

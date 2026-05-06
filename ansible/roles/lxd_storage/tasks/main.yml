@@ -1,0 +1,54 @@
+---
+# lxd_storage: validates that every pool in lxd_storage_pools_required
+# exists on the host. Captures driver/size facts for downstream use.
+#
+# Does NOT create, modify, or delete pools. Pool creation is dangerous
+# (data loss on misuse) and warrants explicit operator action via a
+# separate playbook. See ADR-0010 and the role README.
+
+- name: List existing storage pools (CSV)
+  ansible.builtin.command: lxc storage list --format=csv
+  register: lxd_storage_list_raw
+  changed_when: false
+  check_mode: false
+
+- name: Build the set of existing pool names
+  ansible.builtin.set_fact:
+    lxd_storage_existing_names: >-
+      {{
+        lxd_storage_list_raw.stdout_lines
+        | map('split', ',')
+        | map('first')
+        | list
+      }}
+
+- name: Fail if any required pool is missing
+  ansible.builtin.fail:
+    msg: >-
+      Required LXD storage pool '{{ item.name }}' is missing on this host.
+      Substrate does not create pools (ADR-0010). Create it manually
+      with `lxc storage create {{ item.name }} <driver>` and re-apply.
+  loop: "{{ lxd_storage_pools_required }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when: item.name not in lxd_storage_existing_names
+
+- name: Inspect each required pool
+  ansible.builtin.command: "lxc storage show {{ item.name }}"
+  register: lxd_storage_show
+  loop: "{{ lxd_storage_pools_required }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: false
+  check_mode: false
+
+- name: Expose pool facts to downstream roles
+  ansible.builtin.set_fact:
+    lxd_storage_pool_facts: >-
+      {{
+        dict(
+          lxd_storage_pools_required
+          | map(attribute='name')
+          | zip(lxd_storage_show.results | map(attribute='stdout') | list)
+        )
+      }}

@@ -1,0 +1,17 @@
+---
+galaxy_info:
+  role_name: lxd_container
+  author: ci-fleet
+  description: Provision an LXD container with a class profile.
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - jammy
+        - noble
+  galaxy_tags:
+    - lxd
+
+dependencies:
+  - role: lxd_bridge

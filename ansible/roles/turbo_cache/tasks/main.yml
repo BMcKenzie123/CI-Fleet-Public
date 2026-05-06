@@ -1,0 +1,330 @@
+---
+# Deploy the turbo-cache nginx caching proxy.
+#
+# Bring-up order:
+#   1. Ensure the host bind-mount target exists. The substrate-declared
+#      `turbo-cache` profile mounts /var/lib/ci-fleet/turbo-cache into
+#      /var/cache/nginx; without the host directory the LXC start
+#      fails. Substrate doesn't create the directory because Phase 6
+#      owns the cache lifecycle.
+#   2. Ensure the LXC exists with substrate profiles attached. The
+#      profile owns the static IP, bridge attachment, and bind-mount;
+#      this role only declares the workload.
+#   3. Wait for the container to be exec-reachable.
+#   4. Install nginx + ca-certificates inside.
+#   5. Render the per-vhost config on the host, push it into the
+#      container, validate with `nginx -t` before reloading.
+#   6. Enable + start nginx.
+#   7. Smoke-test each vhost's /_health endpoint from the host.
+
+- name: Ensure turbo-cache host storage directory exists
+  # The cache_storage device in the substrate profile points here.
+  # nginx inside the LXC writes its proxy_cache zones underneath, so
+  # the directory must exist before the container starts. Mode 0755
+  # is fine — LXD remaps inside the user namespace and the cache
+  # itself contains no secrets.
+  ansible.builtin.file:
+    path: "{{ turbo_cache_host_storage_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Validate turbo-cache substrate profile is present
+  # If lxd-substrate.yml hasn't been applied at least once since
+  # Phase 6, the `turbo-cache` profile doesn't exist yet and the
+  # container would inherit only `default`, missing the static IP and
+  # bind-mount. Fail fast with a clear message.
+  ansible.builtin.command: lxc profile show turbo-cache
+  changed_when: false
+  check_mode: false
+  register: _profile_show
+  failed_when: _profile_show.rc != 0
+
+- name: Ensure turbo-cache LXD container exists
+  community.general.lxd_container:
+    name: "{{ turbo_cache_container }}"
+    state: started
+    source:
+      type: image
+      mode: pull
+      server: "{{ lxd_image_server }}"
+      protocol: "{{ lxd_image_protocol }}"
+      alias: "{{ lxd_image_alias }}"
+    profiles: "{{ turbo_cache_profiles }}"
+    wait_for_ipv4_addresses: true
+    timeout: 120
+
+- name: Wait for container to be exec-reachable
+  ansible.builtin.command: lxc exec {{ turbo_cache_container }} -- true
+  changed_when: false
+  retries: 12
+  delay: 2
+  register: _lxc_ready
+  until: _lxc_ready.rc == 0
+
+- name: Install nginx + ca-certificates inside the LXC
+  # ca-certificates is needed for nginx to verify the upstream
+  # registries' TLS certs; nginx is configured to talk HTTPS to
+  # registry.npmjs.org / pypi.org / registry-1.docker.io even though
+  # runners reach the cache over plain HTTP on the internal bridge.
+  ansible.builtin.shell: |
+    lxc exec {{ turbo_cache_container }} -- bash -c '
+      set -e
+      need_install=0
+      for pkg in nginx ca-certificates curl; do
+        dpkg-query -W -f="${Status}" "$pkg" 2>/dev/null \
+          | grep -q "install ok installed" \
+          || need_install=1
+      done
+      if [ "$need_install" -eq 1 ]; then
+        apt-get update -y
+        DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          nginx ca-certificates curl
+        echo CHANGED
+      else
+        echo ALREADY_INSTALLED
+      fi
+    '
+  args:
+    executable: /bin/bash
+  register: _deps
+  changed_when: "'CHANGED' in _deps.stdout"
+
+- name: Disable the default nginx site
+  # nginx's default `/etc/nginx/sites-enabled/default` listens on :80
+  # and would conflict with nothing here, but it also litters the
+  # config and confuses operators inspecting `nginx -T`. Removing the
+  # symlink is idempotent — `lxc exec ... rm -f` exits 0 on missing.
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} --
+    rm -f {{ turbo_cache_default_site_link }}
+  register: _default_disabled
+  changed_when: false
+
+- name: Render turbo-cache nginx config on the host
+  ansible.builtin.template:
+    src: turbo-cache.conf.j2
+    dest: "/var/lib/ci-fleet/turbo-cache.conf.rendered"
+    owner: root
+    group: root
+    mode: "0644"
+  register: _config_rendered
+
+- name: Push nginx config into the LXC
+  # md5sum compare keeps this idempotent across re-runs; only the
+  # actual config update path notifies a reload.
+  ansible.builtin.shell: |
+    set -e
+    src=/var/lib/ci-fleet/turbo-cache.conf.rendered
+    dst={{ turbo_cache_config_path }}
+    have=$(lxc exec {{ turbo_cache_container }} -- bash -c "md5sum $dst 2>/dev/null | awk '{print \$1}'" || true)
+    want=$(md5sum "$src" | awk '{print $1}')
+    if [ "$have" != "$want" ]; then
+      lxc file push --uid 0 --gid 0 --mode 0644 "$src" {{ turbo_cache_container }}"$dst"
+      echo CHANGED
+    else
+      echo OK
+    fi
+  args:
+    executable: /bin/bash
+  register: _config_push
+  changed_when: "'CHANGED' in _config_push.stdout"
+
+- name: Enable the turbo-cache site
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} --
+    ln -sf {{ turbo_cache_config_path }} {{ turbo_cache_config_link }}
+  register: _site_enabled
+  changed_when: false
+
+- name: Pre-create cache subdirectories owned by nginx user
+  # The proxy_cache_path directives in the nginx config reference
+  # /var/cache/nginx/{npm,pypi,docker}, which is the bind-mount of
+  # /var/lib/ci-fleet/turbo-cache on the host. nginx -t calls mkdir()
+  # for each cache zone and fails with EACCES because the host
+  # directory is root-owned and www-data inside the LXC has no write
+  # access through the user-namespace mapping. Creating the
+  # subdirectories from inside the container writes through the
+  # idmap so nginx sees them as owned by its own UID.
+  ansible.builtin.command:
+    cmd: lxc exec {{ turbo_cache_container }} -- mkdir -p /var/cache/nginx/npm /var/cache/nginx/pypi /var/cache/nginx/docker
+  changed_when: false
+
+- name: Chown cache subdirectories to nginx user
+  ansible.builtin.command:
+    cmd: lxc exec {{ turbo_cache_container }} -- chown -R www-data:www-data /var/cache/nginx
+  changed_when: false
+
+- name: Validate nginx config before reload
+  # `nginx -t` parses the full config; a syntax error here fails the
+  # task without leaving a stopped or half-reloaded service behind.
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} -- nginx -t
+  changed_when: false
+
+- name: Enable and start nginx inside the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} --
+    systemctl enable --now nginx
+  register: _nginx_enable
+  changed_when: _nginx_enable.rc == 0 and 'Created symlink' in _nginx_enable.stderr
+
+- name: Reload nginx if config changed
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} --
+    systemctl reload nginx
+  when: _config_push is changed
+  changed_when: true
+
+- name: Health-check turbo-cache npm vhost
+  ansible.builtin.uri:
+    url: "http://{{ turbo_cache_listen_address }}:{{ turbo_cache_npm_listen_port }}/_health"
+    status_code: 200
+    return_content: false
+  register: _hc_npm
+  retries: "{{ turbo_cache_health_retries }}"
+  delay: "{{ turbo_cache_health_delay }}"
+  until: _hc_npm.status == 200
+
+- name: Health-check turbo-cache pypi vhost
+  ansible.builtin.uri:
+    url: "http://{{ turbo_cache_listen_address }}:{{ turbo_cache_pypi_listen_port }}/_health"
+    status_code: 200
+    return_content: false
+  register: _hc_pypi
+  retries: "{{ turbo_cache_health_retries }}"
+  delay: "{{ turbo_cache_health_delay }}"
+  until: _hc_pypi.status == 200
+
+- name: Health-check turbo-cache docker vhost
+  ansible.builtin.uri:
+    url: "http://{{ turbo_cache_listen_address }}:{{ turbo_cache_docker_listen_port }}/_health"
+    status_code: 200
+    return_content: false
+  register: _hc_docker
+  retries: "{{ turbo_cache_health_retries }}"
+  delay: "{{ turbo_cache_health_delay }}"
+  until: _hc_docker.status == 200
+
+# --- Phase 7: nginx-prometheus-exporter sidecar ---------------------
+# Pinned binary release polling the in-LXC localhost stub_status
+# block, exposing standard nginx_* metrics on the bridge IP.
+# Per-zone cache hit-rate is not surfaced (stub_status doesn't break
+# down by cache zone); Phase 7.x can add a log-tailing exporter for
+# that if needed. See ADR-0020.
+
+- name: Ensure nginx-prometheus-exporter user exists in the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} --
+    bash -lc 'id -u {{ turbo_cache_nginx_exporter_user }} >/dev/null 2>&1 ||
+    useradd --system --no-create-home --shell /usr/sbin/nologin
+    {{ turbo_cache_nginx_exporter_user }}'
+  register: _exporter_user
+  changed_when: _exporter_user.rc == 0 and _exporter_user.stderr == ""
+
+- name: Check existing nginx-prometheus-exporter version in the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} --
+    bash -lc 'test -x {{ turbo_cache_nginx_exporter_install_dir }}/nginx-prometheus-exporter &&
+    {{ turbo_cache_nginx_exporter_install_dir }}/nginx-prometheus-exporter --version 2>&1
+    | head -n1'
+  register: _existing_exporter_version
+  changed_when: false
+  failed_when: false
+
+- name: Download nginx-prometheus-exporter tarball into the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} --
+    bash -lc 'curl --fail --silent --show-error --location
+    --output /tmp/nginx-prometheus-exporter.tar.gz
+    {{ turbo_cache_nginx_exporter_url }}'
+  changed_when: true
+  when: turbo_cache_nginx_exporter_version not in _existing_exporter_version.stdout
+
+- name: Verify SHA256 of nginx-prometheus-exporter tarball
+  # Same threat-model rationale as the actions-runner / node_exporter
+  # pin: refuses to extract a tarball whose hash doesn't match.
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} --
+    bash -lc 'echo "{{ turbo_cache_nginx_exporter_sha256 }}  /tmp/nginx-prometheus-exporter.tar.gz"
+    | sha256sum --check --status'
+  changed_when: false
+  when: turbo_cache_nginx_exporter_version not in _existing_exporter_version.stdout
+
+- name: Extract nginx-prometheus-exporter binary
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} --
+    bash -lc 'tar -xzf /tmp/nginx-prometheus-exporter.tar.gz -C /tmp &&
+    install -o root -g root -m 0755
+    /tmp/nginx-prometheus-exporter
+    {{ turbo_cache_nginx_exporter_install_dir }}/nginx-prometheus-exporter &&
+    rm -f /tmp/nginx-prometheus-exporter /tmp/nginx-prometheus-exporter.tar.gz
+    /tmp/LICENSE /tmp/README.md'
+  changed_when: true
+  when: turbo_cache_nginx_exporter_version not in _existing_exporter_version.stdout
+
+- name: Render nginx-prometheus-exporter systemd unit on the host
+  ansible.builtin.template:
+    src: nginx-prometheus-exporter.service.j2
+    dest: "/var/lib/ci-fleet/nginx-prometheus-exporter.service"
+    owner: root
+    group: root
+    mode: "0644"
+  register: _exporter_unit_rendered
+
+- name: Push nginx-prometheus-exporter systemd unit into the LXC
+  ansible.builtin.shell: |
+    set -e
+    src=/var/lib/ci-fleet/nginx-prometheus-exporter.service
+    dst={{ turbo_cache_nginx_exporter_unit_path }}
+    have=$(lxc exec {{ turbo_cache_container }} -- bash -c "md5sum $dst 2>/dev/null | awk '{print \$1}'" || true)
+    want=$(md5sum "$src" | awk '{print $1}')
+    if [ "$have" != "$want" ]; then
+      lxc file push --uid 0 --gid 0 --mode 0644 "$src" {{ turbo_cache_container }}"$dst"
+      echo CHANGED
+    else
+      echo OK
+    fi
+  args:
+    executable: /bin/bash
+  register: _exporter_unit_push
+  changed_when: "'CHANGED' in _exporter_unit_push.stdout"
+
+- name: Reload systemd inside the LXC (nginx exporter)
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} -- systemctl daemon-reload
+  changed_when: true
+  when: _exporter_unit_push is changed
+
+- name: Enable + start nginx-prometheus-exporter inside the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} --
+    systemctl enable --now nginx-prometheus-exporter.service
+  register: _exporter_enable
+  changed_when: _exporter_enable.rc == 0 and 'Created symlink' in _exporter_enable.stderr
+
+- name: Restart nginx-prometheus-exporter if unit changed
+  ansible.builtin.command: >-
+    lxc exec {{ turbo_cache_container }} --
+    systemctl restart nginx-prometheus-exporter.service
+  changed_when: true
+  when: _exporter_unit_push is changed
+
+- name: Verify nginx-prometheus-exporter /metrics serves nginx_connections_active
+  ansible.builtin.uri:
+    url: "http://{{ turbo_cache_listen_address }}:{{ turbo_cache_nginx_exporter_listen_port }}/metrics"
+    status_code: 200
+    return_content: true
+  register: _exporter_metrics
+  retries: "{{ turbo_cache_health_retries }}"
+  delay: "{{ turbo_cache_health_delay }}"
+  until:
+    - _exporter_metrics.status == 200
+    - "'nginx_connections_active' in _exporter_metrics.content"
+
+- name: Install node_exporter inside the turbo-cache LXC (Phase 7)
+  ansible.builtin.include_role:
+    name: node_exporter
+  vars:
+    node_exporter_target_container: "{{ turbo_cache_container }}"

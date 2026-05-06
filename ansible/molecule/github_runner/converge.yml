@@ -1,0 +1,8 @@
+---
+- name: Converge
+  hosts: all
+  become: true
+  tasks:
+    - name: Apply github_runner role
+      ansible.builtin.include_role:
+        name: github_runner

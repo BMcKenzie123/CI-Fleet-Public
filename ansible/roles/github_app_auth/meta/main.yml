@@ -1,0 +1,19 @@
+---
+galaxy_info:
+  role_name: github_app_auth
+  author: ci-fleet
+  description: Deploy the auth-helper service that mints runner registration tokens.
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+  galaxy_tags:
+    - github
+    - security
+
+# auth-helper has its own LXC lifecycle (single, named container with a
+# bind-mounted private key). It does not use the generic lxd_container
+# role, which is sized for ephemeral runner containers.
+dependencies: []

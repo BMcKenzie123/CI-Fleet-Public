@@ -1,0 +1,40 @@
+---
+# Full apply. Bring-up order is encoded by the import sequence below:
+# host prep → bridge → firewall → auth-helper → cache → runners → exporters.
+#
+# Idempotent. Re-running with no inventory or role changes should report
+# 0 changed.
+
+- name: Bootstrap host
+  ansible.builtin.import_playbook: bootstrap.yml
+
+- name: Network (bridge + nftables)
+  ansible.builtin.import_playbook: network.yml
+
+- name: Auth-helper service
+  hosts: ci_hosts
+  become: true
+  tags: [auth-helper]
+  roles:
+    - role: github_app_auth
+
+- name: Turbo cache
+  hosts: ci_hosts
+  become: true
+  tags: [turbo-cache]
+  roles:
+    - role: turbo_cache
+
+- name: Runners
+  ansible.builtin.import_playbook: runners.yml
+
+- name: Bots
+  # Phase 8a (ADR-0021): provisions the bots tenant slots
+  # (substrate-only — bot software is deployed by the
+  # autobot-fork-of-fork repo against these slots). Imported here so
+  # observability.yml below picks up the bot LXCs in the regenerated
+  # file_sd_targets.json on the same site.yml apply.
+  ansible.builtin.import_playbook: bots.yml
+
+- name: Observability
+  ansible.builtin.import_playbook: observability.yml

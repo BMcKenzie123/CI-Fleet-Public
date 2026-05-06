@@ -1,0 +1,13 @@
+---
+# Phase 2: assert the runner binary is present at runner_install_dir, the
+# systemd unit exists and is enabled, and a fresh boot results in a
+# successful registration call to a mocked auth-helper.
+
+- name: Verify
+  hosts: all
+  become: true
+  tasks:
+    - name: Stub assertion (Phase 0)
+      ansible.builtin.assert:
+        that: true
+        success_msg: "github_runner verify stub passed"

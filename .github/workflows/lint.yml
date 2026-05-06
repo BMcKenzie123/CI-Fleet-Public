@@ -1,0 +1,51 @@
+---
+name: lint
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # ansible-lint resolves `roles:` references via this path.
+  ANSIBLE_ROLES_PATH: ${{ github.workspace }}/ansible/roles
+
+jobs:
+  pre-commit:
+    # Previous: runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, light]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install pre-commit + ansible-core
+        run: pip install pre-commit ansible-core
+      - name: Install Ansible collections
+        run: ansible-galaxy collection install -r ansible/requirements.yml
+      - name: Run pre-commit on all files
+        run: pre-commit run --all-files --show-diff-on-failure
+
+  python:
+    # Previous: runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, light]
+    defaults:
+      run:
+        working-directory: auth-helper
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: auth-helper/pyproject.toml
+      - name: Install
+        run: pip install -e '.[dev]'
+      - name: ruff
+        run: ruff check .
+      - name: pytest
+        run: pytest -q

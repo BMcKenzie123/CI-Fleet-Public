@@ -1,0 +1,11 @@
+# Allowlist for gitleaks. One fingerprint per line.
+#
+# Each entry must be justified — the goal is to keep this file small
+# and auditable.
+
+# Initial commit (c7b3936) included a placeholder vault.yml with literal
+# "-----BEGIN RSA PRIVATE KEY-----" / "REPLACE_ME_WITH_VAULTED_KEY"
+# markers, before it was decided that vault.yml should never be tracked
+# in plaintext (see .gitignore and vault.yml.example). The placeholder
+# never contained a real key. The follow-up commit removes the file.
+c7b39363c4a216c16d07459d87d4bf1e40b51b00:ansible/inventory/production/group_vars/all/vault.yml:private-key:14

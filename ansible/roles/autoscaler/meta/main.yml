@@ -1,0 +1,22 @@
+---
+galaxy_info:
+  role_name: autoscaler
+  author: ci-fleet
+  description: Pool-with-watermarks autoscaler for the ci-light runner pool (Phase 8b).
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+  galaxy_tags:
+    - ci
+    - autoscaling
+
+# The autoscaler reads the runner-state signal from
+# github-runner-exporter (10.50.0.6:9200) and shells out to ansible-
+# playbook + scripts/nuke-runner.sh to mutate the fleet. Runtime
+# dependencies are stated as host-side packages (ansible, lxd, gh)
+# rather than ansible role dependencies; ADR-0025 is the host-vs-
+# LXC placement decision.
+dependencies: []

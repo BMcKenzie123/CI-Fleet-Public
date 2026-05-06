@@ -1,0 +1,89 @@
+---
+# turbo_cache — nginx caching proxy for npm/pypi/docker registry pulls.
+# One LXC, three virtual hosts (one per upstream registry), each with
+# its own proxy_cache zone backed by a host bind-mount. See ADR-0017
+# for the choice of nginx over specialized per-registry tools and
+# ADR-0018 for the runner-env-var discovery model.
+
+# Container layout. The substrate-declared profile (tenants.yml)
+# pins the bridge attachment, the static IP, and the host bind-mount
+# from /var/lib/ci-fleet/turbo-cache to /var/cache/nginx; this role
+# layers the nginx config on top.
+turbo_cache_container: turbo-cache
+turbo_cache_listen_address: "{{ turbo_cache_ip }}"
+
+# Per-vhost ports. Sourced from inventory so the role, the firewall
+# allowlist, and the runner env vars stay in lockstep.
+turbo_cache_npm_listen_port: "{{ turbo_cache_npm_port }}"
+turbo_cache_pypi_listen_port: "{{ turbo_cache_pypi_port }}"
+turbo_cache_docker_listen_port: "{{ turbo_cache_docker_port }}"
+
+# Upstream registries each vhost proxies to. Public registries only;
+# private/auth-required registries (e.g. ghcr.io, npm.pkg.github.com)
+# are explicitly out of scope for Phase 6.
+turbo_cache_npm_upstream: "https://registry.npmjs.org"
+turbo_cache_pypi_upstream: "https://pypi.org"
+turbo_cache_docker_upstream: "https://registry-1.docker.io"
+
+# Per-zone cache budget. Sized for a fleet of 6 runners doing npm/pip/
+# docker work; total ceiling 40 GB on a 2 TB host disk. proxy_cache_path
+# enforces these as soft caps — nginx evicts oldest entries when the
+# zone exceeds max_size. `inactive=30d` evicts entries that haven't
+# been served in 30 days, regardless of size.
+turbo_cache_npm_max_size: "10g"
+turbo_cache_pypi_max_size: "10g"
+turbo_cache_docker_max_size: "20g"
+turbo_cache_inactive: "30d"
+
+# Cache TTL for successful responses. Package tarballs are immutable
+# once published, so 30 days is conservative; in practice the
+# inactive eviction triggers first.
+turbo_cache_valid: "30d"
+
+# LXD profiles attached to the container. The substrate-declared
+# `turbo-cache` profile owns the static IP, bridge attachment, and
+# the cache_storage bind-mount; tacking it onto `default` matches the
+# auth-helper pattern.
+turbo_cache_profiles: ["default", "turbo-cache"]
+
+# Base image — match auth-helper / runners for cache reuse.
+lxd_image_server: "https://cloud-images.ubuntu.com/releases"
+lxd_image_protocol: "simplestreams"
+lxd_image_alias: "noble"
+
+# Host path the substrate profile bind-mounts into the container.
+# Persisting the cache zones here means a container restart doesn't
+# re-warm cold — exactly the cost this phase exists to eliminate.
+turbo_cache_host_storage_dir: /var/lib/ci-fleet/turbo-cache
+
+# In-container layout.
+turbo_cache_config_path: /etc/nginx/sites-available/turbo-cache.conf
+turbo_cache_config_link: /etc/nginx/sites-enabled/turbo-cache.conf
+turbo_cache_default_site_link: /etc/nginx/sites-enabled/default
+
+# Health check polling.
+turbo_cache_health_retries: 12
+turbo_cache_health_delay: 3
+
+# nginx-prometheus-exporter sidecar (Phase 7). Polls the localhost-
+# only stub_status block in the rendered nginx config and exposes
+# standard nginx_* metrics on the LXC's bridge IP.
+#
+# Per-zone cache hit-rate is not surfaced (stub_status doesn't break
+# down by zone); Phase 7.x can add a log-tailing exporter for that
+# if needed. See ADR-0020 for the handoff scope.
+turbo_cache_nginx_exporter_version: "1.5.1"
+# Repo moved from nginxinc/ to nginx/ in the 2024 F5 GitHub
+# reorg, and assets switched to underscore-separated
+# (`linux_amd64`) filenames. Source of truth for current pin:
+#   https://github.com/nginx/nginx-prometheus-exporter/releases
+turbo_cache_nginx_exporter_url: >-
+  https://github.com/nginx/nginx-prometheus-exporter/releases/download/v{{ turbo_cache_nginx_exporter_version }}/nginx-prometheus-exporter_{{ turbo_cache_nginx_exporter_version }}_linux_amd64.tar.gz
+turbo_cache_nginx_exporter_sha256: "42ddc7ac31c70021d2a5c10414d473526490769632c1ef430b95d76dd1e3c187"
+turbo_cache_nginx_exporter_listen_port: "{{ turbo_cache_nginx_exporter_port }}"
+turbo_cache_nginx_exporter_install_dir: "/usr/local/bin"
+turbo_cache_nginx_exporter_unit_path: "/etc/systemd/system/nginx-prometheus-exporter.service"
+turbo_cache_nginx_exporter_user: "nginx-exporter"
+# stub_status URL the exporter scrapes (in-LXC localhost listener
+# rendered by the nginx config template).
+turbo_cache_stub_status_url: "http://127.0.0.1:8081/stub_status"

@@ -1,0 +1,25 @@
+---
+galaxy_info:
+  role_name: runner_reconciler
+  author: ci-fleet
+  description: >-
+    Auto-heal de-registered light runners by polling
+    github-runner-exporter and re-running the github_runner role on
+    any runner whose ci_fleet_runner_online has been zero for more
+    than the offline threshold.
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+  galaxy_tags:
+    - ci
+    - reconciliation
+
+# Host-level systemd timer (5 min) running on app-1, parallel to the
+# Phase 8b autoscaler. The reconciler shells out to ansible-playbook
+# runners-reconcile.yml on the same host. ADR-0025's host-vs-LXC
+# placement rationale applies — the reconciler needs the same lxd /
+# ansible / inventory access the autoscaler does.
+dependencies: []

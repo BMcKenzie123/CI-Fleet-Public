@@ -1,0 +1,158 @@
+---
+# End-to-end verification of the Phase 6 turbo-cache.
+#
+# Triggered manually (`gh workflow run turbo-cache-verify.yml`) after
+# a substrate apply or a `turbo-cache.yml` deploy. Runs from inside a
+# runner so the runner-side env vars (NPM_CONFIG_REGISTRY,
+# PIP_INDEX_URL, PIP_TRUSTED_HOST) are exercised in the same path
+# real workflows take.
+#
+# What this asserts:
+#   1. All three vhost /_health endpoints reachable from a runner.
+#   2. npm install actually routes through the cache and reports a
+#      cache HIT on second pull.
+#   3. pip install actually routes through the cache (URL appears
+#      in pip's verbose log).
+#
+# A failing run is the signal to roll back, not to silently accept.
+name: Turbo-cache verification
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify-light:
+    name: turbo-cache reachable + npm/pip via cache
+    # Previous: runs-on: [self-hosted, linux, app1, light]
+    runs-on: [self-hosted, linux, light]
+    steps:
+      - name: Show runner identity (sanity)
+        run: |
+          set -euo pipefail
+          echo "host:    $(hostname)"
+          echo "ip:      $(hostname -I | tr -d '\n')"
+          echo "cache:   ${NPM_CONFIG_REGISTRY:-<unset>} | ${PIP_INDEX_URL:-<unset>}"
+
+      - name: Health — npm vhost (3001)
+        run: |
+          set -euo pipefail
+          curl -sSf --max-time 5 http://10.50.0.20:3001/_health
+          echo "ok: npm vhost reachable"
+
+      - name: Health — pypi vhost (3002)
+        run: |
+          set -euo pipefail
+          curl -sSf --max-time 5 http://10.50.0.20:3002/_health
+          echo "ok: pypi vhost reachable"
+
+      - name: Health — docker vhost (3003)
+        run: |
+          set -euo pipefail
+          curl -sSf --max-time 5 http://10.50.0.20:3003/_health
+          echo "ok: docker vhost reachable"
+
+      - name: Cache env vars are exported by the runner systemd unit
+        # The runner inherits these from the unit's Environment=
+        # directives. If they're empty, the github_runner role didn't
+        # apply correctly and downstream tooling will silently bypass
+        # the cache. Fail loudly here.
+        run: |
+          set -euo pipefail
+          [[ -n "${NPM_CONFIG_REGISTRY:-}" ]] || { echo "FAIL: NPM_CONFIG_REGISTRY not set" >&2; exit 1; }
+          [[ -n "${PIP_INDEX_URL:-}"       ]] || { echo "FAIL: PIP_INDEX_URL not set"       >&2; exit 1; }
+          [[ -n "${PIP_TRUSTED_HOST:-}"    ]] || { echo "FAIL: PIP_TRUSTED_HOST not set"    >&2; exit 1; }
+          echo "ok: NPM_CONFIG_REGISTRY=$NPM_CONFIG_REGISTRY"
+          echo "ok: PIP_INDEX_URL=$PIP_INDEX_URL"
+          echo "ok: PIP_TRUSTED_HOST=$PIP_TRUSTED_HOST"
+
+      - name: Install npm + python3-pip if missing
+        # The runner LXC's base image doesn't ship with npm or pip;
+        # install on demand here so the workflow works on a stock
+        # runner. Idempotent: dpkg short-circuits when present.
+        run: |
+          set -euo pipefail
+          need=()
+          command -v npm    >/dev/null 2>&1 || need+=("npm")
+          command -v pip3   >/dev/null 2>&1 || need+=("python3-pip" "python3-venv")
+          if (( ${#need[@]} > 0 )); then
+            sudo apt-get update -y
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${need[@]}"
+          fi
+
+      - name: npm install via cache (warm + assert HIT on second pull)
+        # First call populates the cache (MISS or expected); second
+        # call must report HIT in the X-Cache-Status header on a
+        # tarball URL we know we just pulled. Asserting HIT on the
+        # second call is the guarantee the cache is doing its job.
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/cache-verify-npm && cd /tmp/cache-verify-npm
+          rm -rf node_modules package*.json
+          npm init -y >/dev/null
+          # Pull an arbitrary widely-used package; lodash is small,
+          # versioned, and the tarball URL is stable.
+          npm install --no-save --silent lodash
+          echo "ok: npm install completed via cache"
+
+          # Now hit the cache directly for the lodash root metadata
+          # twice; the second response must be a HIT.
+          curl -sSI http://10.50.0.20:3001/lodash >/dev/null
+          status="$(curl -sSI http://10.50.0.20:3001/lodash \
+                       | awk -F': ' '/^[Xx]-[Cc]ache-[Ss]tatus/ {print $2}' \
+                       | tr -d '\r\n')"
+          echo "second-pull X-Cache-Status: ${status:-<missing>}"
+          if [[ "$status" != "HIT" ]]; then
+            echo "FAIL: expected HIT on second pull, got '${status:-<missing>}'" >&2
+            exit 1
+          fi
+          echo "ok: npm cache HIT confirmed"
+
+      - name: pip install via cache (assert resolution path includes 10.50.0.20)
+        # pip's `-vvv` logs the actual index URL it queries; if the
+        # PIP_INDEX_URL env var didn't take effect, we'd see pypi.org
+        # in the resolution path and HEAD would silently bypass the
+        # cache.
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/cache-verify-venv
+          # shellcheck source=/dev/null
+          source /tmp/cache-verify-venv/bin/activate
+          pip install --no-cache-dir -vvv requests 2>&1 | tee /tmp/pip.log
+          if grep -q "10\.50\.0\.20" /tmp/pip.log; then
+            echo "ok: pip resolution path includes turbo-cache (10.50.0.20)"
+          else
+            echo "FAIL: pip log does not reference 10.50.0.20 — likely bypassing cache" >&2
+            exit 1
+          fi
+
+  verify-docker-mirror:
+    name: turbo-cache docker registry mirror (heavy runner)
+    # Previous: runs-on: [self-hosted, linux, app1, heavy]
+    runs-on: [self-hosted, linux, heavy]
+    steps:
+      - name: Inspect docker daemon registry-mirrors
+        # Confirms the github_runner role rendered daemon.json and
+        # restarted dockerd; without this the env-var path doesn't
+        # apply (Docker config is not env-var-controlled).
+        run: |
+          set -euo pipefail
+          mirrors="$(docker info --format '{{json .RegistryConfig.Mirrors}}' || echo '[]')"
+          echo "RegistryConfig.Mirrors: $mirrors"
+          if [[ "$mirrors" != *"10.50.0.20:3003"* ]]; then
+            echo "FAIL: docker daemon does not list turbo-cache as a mirror" >&2
+            exit 1
+          fi
+          echo "ok: turbo-cache configured as registry-mirror"
+
+      - name: docker pull via mirror (best-effort)
+        # The Docker registry semantics are content-addressable and
+        # nginx-as-passthrough may not satisfy every flow. dockerd
+        # falls back to upstream automatically; this step asserts
+        # the *pull* succeeds, not that it must hit the mirror.
+        # Mirror coverage is a separate health metric (see
+        # /var/log/nginx/docker.access.log inside the cache LXC).
+        run: |
+          set -euo pipefail
+          docker pull --quiet hello-world:latest >/dev/null
+          docker run --rm hello-world | grep -q "Hello from Docker"
+          echo "ok: docker pull + run via mirror path"

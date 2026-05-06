@@ -1,0 +1,27 @@
+---
+# Deploy the ci-fleet runner fleet.
+#
+# The set of runners is declared in inventory at
+# `group_vars/lxd_hosts/runners.yml`. This playbook iterates that list
+# and applies the github_runner role once per entry. Adding or removing
+# a runner is an inventory edit; no playbook changes required.
+#
+# Substrate-declared profiles (ci-light / ci-heavy) own resource caps
+# and bridge attachment; the role layers per-runner identity (name,
+# labels, optional Docker-in-LXD) on top.
+- name: Deploy CI runners
+  hosts: app1
+  connection: local
+  become: true
+  tags: [runners]
+  tasks:
+    - name: Apply github_runner role per declared runner
+      ansible.builtin.include_role:
+        name: github_runner
+      vars:
+        runner_name: "{{ item.name }}"
+        runner_profile: "{{ item.profile }}"
+        runner_labels: "{{ item.labels }}"
+      loop: "{{ runners }}"
+      loop_control:
+        label: "{{ item.name }}"

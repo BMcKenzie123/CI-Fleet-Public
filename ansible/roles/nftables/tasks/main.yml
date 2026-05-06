@@ -1,0 +1,71 @@
+---
+# nftables: render and apply the inet ci_fleet table.
+#
+# Phase 8a generalises this role from "ci tenant only" (zone-based
+# lookups against lxd_bridges) to "iterates over tenants" (per-
+# tenant policy block + a cross-tenant default-deny matrix). Inputs
+# come from the inventory `tenants` dict via the
+# tenant_workload_bridges + tenant_bridge_pairs filters; the role
+# itself no longer resolves zones to bridge names.
+#
+# Bring-up:
+#   1. Ensure /etc/nftables.d exists.
+#   2. Ensure /etc/nftables.conf includes /etc/nftables.d/*.conf so
+#      the rendered file is loaded on boot.
+#   3. Render /etc/nftables.d/ci-fleet.conf, syntax-checked with
+#      `nft -c -f` before placement.
+#   4. Apply with `nft -f` — adds-or-replaces only the `inet
+#      ci_fleet` table, leaving UFW's tables and LXD's NAT untouched
+#      (see ADR-0016 and the Phase 5 incident note in RUNBOOK).
+#
+# Idempotency: when the rendered bytes match what is already on
+# disk, the template task is unchanged and the apply task is
+# skipped. Re-runs against an already-correct host report 0 changed.
+
+- name: Ensure /etc/nftables.d exists
+  ansible.builtin.file:
+    path: /etc/nftables.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# nftables.service on Ubuntu loads /etc/nftables.conf only. Adding
+# `include "/etc/nftables.d/*.conf"` makes the service pick up our
+# rendered file on boot, which is when persistence matters (UFW and
+# LXD reprogram their own rules after nftables.service starts, so
+# there is no conflict at boot time). Operator-owned content in
+# /etc/nftables.conf is preserved; we only append the include
+# directive when missing.
+- name: Ensure /etc/nftables.conf includes /etc/nftables.d/*.conf
+  ansible.builtin.lineinfile:
+    path: /etc/nftables.conf
+    line: 'include "/etc/nftables.d/*.conf"'
+    state: present
+    insertafter: EOF
+
+# `validate` runs `nft -c -f <tmp>` against the rendered file before
+# placement; a syntax error fails the task without overwriting the
+# live config. `register` exposes whether the file changed so the
+# apply task below only runs when the on-disk content actually moved.
+- name: Render the ci_fleet ruleset
+  ansible.builtin.template:
+    src: ci-fleet.conf.j2
+    dest: "{{ nft_config_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: "nft -c -f %s"
+  register: nft_ci_fleet_rendered
+
+# `nft -f` adds-or-replaces the named tables in the file (here:
+# `inet ci_fleet`) without touching anything else in the running
+# ruleset. UFW's iptables-nft tables and LXD's `ip nat` table are
+# left intact — unlike `systemctl reload nftables`, which would
+# rebuild the entire live ruleset from disk and wipe both. See the
+# Phase 5 incident note in RUNBOOK.md.
+- name: Apply ci_fleet ruleset (without disturbing UFW/LXD rules)
+  ansible.builtin.command:
+    cmd: "nft -f {{ nft_config_path }}"
+  changed_when: true
+  when: nft_ci_fleet_rendered is changed

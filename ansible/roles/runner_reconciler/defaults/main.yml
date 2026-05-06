@@ -1,0 +1,86 @@
+---
+# runner_reconciler — host-level systemd timer that auto-heals
+# light runners that GitHub has server-side de-registered while
+# the LXC is still alive (RUNBOOK "Runner agent crashed/
+# deregistered"). Phase 8x.
+#
+# Runs every `reconciler_interval`, queries the runner exporter,
+# and re-applies the github_runner role for any runner that has
+# been reporting offline for `reconciler_offline_threshold` and
+# was last reconciled more than `reconciler_backoff` ago. Heavy
+# tier is intentionally excluded — see comment in the script for
+# why.
+
+reconciler_config: "{{ ci_runner_reconciler | default({}) }}"
+
+reconciler_enabled: "{{ reconciler_config.enabled | default(false) }}"
+
+# Cadence of the systemd timer. Fast enough that a routine
+# de-register is fixed before the on-call notices the offline
+# alert; slow enough that the polling cost is negligible.
+reconciler_interval: "{{ reconciler_config.interval | default('5min') }}"
+
+# Don't act until a runner has been offline this long. 10 min
+# absorbs the ~5 min "transient blip" window plus a re-register
+# attempt that the runner agent might be making on its own. Below
+# 10 min and the reconciler races the alert; above it and recovery
+# is unnecessarily slow.
+reconciler_offline_threshold_seconds: "{{ reconciler_config.offline_threshold_seconds | default(600) }}"
+
+# After a recovery attempt, refuse to act on the same runner again
+# for this long. Prevents a tight loop where GitHub keeps deleting
+# the runner row on each register (org-side configuration drift)
+# and the reconciler keeps re-registering. 30 min gives the on-call
+# a window to investigate before the next attempt fires.
+reconciler_backoff_seconds: "{{ reconciler_config.backoff_seconds | default(1800) }}"
+
+# Where to read the runner state signal from. Same exporter the
+# autoscaler uses; the reconciler is a sibling, not a downstream.
+reconciler_exporter_url: "{{ reconciler_config.exporter_url | default('http://' ~ runner_exporter_ip ~ ':' ~ runner_exporter_port) }}"
+
+# Which runner classes to operate on. Heavy is excluded by default:
+# heavy runners are rare enough (~2 in production) that an unhealthy
+# one warrants on-call investigation rather than automatic recovery,
+# and a misbehaving Docker layer inside a heavy runner can take
+# multi-minute apt cycles to re-converge — surprising for a 5 min
+# timer.
+reconciler_target_classes: "{{ reconciler_config.target_classes | default(['light']) }}"
+
+# Filesystem layout. Mirrors the autoscaler role's defaults so an
+# operator looking at /var/lib/ci-fleet/ sees a consistent layout.
+reconciler_install_dir: /opt/ci-fleet
+reconciler_state_dir: /var/lib/ci-fleet/runner-reconciler
+reconciler_state_path: "{{ reconciler_state_dir }}/state.json"
+reconciler_metrics_path: "{{ reconciler_state_dir }}/metrics.prom"
+reconciler_lock_path: /run/ci-fleet-runner-reconciler.lock
+reconciler_script_path: /usr/local/sbin/ci-fleet-runner-reconciler
+reconciler_inventory_dir: "{{ reconciler_install_dir }}/ansible/inventory/production"
+reconciler_ansible_playbook_bin: /usr/bin/ansible-playbook
+reconciler_reconcile_playbook: "{{ reconciler_install_dir }}/ansible/playbooks/runners-reconcile.yml"
+reconciler_vault_password_file: /etc/ci-fleet/vault-pass
+
+# Service identity. Runs as root: it shells out to ansible-playbook
+# which already needs root for lxc / systemctl inside the
+# github_runner role, and root-owned timers + units are the simpler
+# (and more conventional) host-cron pattern. The autoscaler uses a
+# dedicated service user because it's a long-lived daemon; the
+# reconciler is a one-shot re-fired by the timer.
+reconciler_service_name: ci-fleet-runner-reconciler
+
+# Subprocess timeout for one ansible-playbook invocation. The
+# github_runner role on a warm LXC takes ~10 s to re-register. 120 s
+# absorbs a cold cache (apt update inside the LXC) without letting
+# a wedged playbook block the next timer tick.
+reconciler_subprocess_timeout_seconds: 120
+
+# HTTP timeout for one /metrics scrape. The exporter responds in
+# < 1 s on a healthy poll; 5 s is generous.
+reconciler_exporter_timeout_seconds: 5
+
+# Where to drop the Prometheus textfile-collector .prom file. The
+# integration team's host-level node_exporter (out of scope for
+# ci-fleet — see RUNBOOK "Inventory") can be pointed at this path
+# via --collector.textfile.directory. If the collector is not
+# enabled, the file still gets written but nothing scrapes it; the
+# JSON logs in journald remain the primary observability surface.
+reconciler_metrics_dir: "{{ reconciler_state_dir }}"

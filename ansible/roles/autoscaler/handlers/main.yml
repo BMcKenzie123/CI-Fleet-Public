@@ -1,0 +1,9 @@
+---
+- name: reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: restart ci-fleet-autoscaler
+  ansible.builtin.systemd:
+    name: "{{ autoscaler_service_name }}.service"
+    state: restarted

@@ -1,0 +1,14 @@
+---
+# List of profiles to manage. Each entry follows the spec documented
+# in README.md (name, description, config, devices).
+lxd_profiles: []
+
+# Merge vs. replace semantics for profile devices/config:
+#   - "merge"   : substrate-declared keys overwrite same-named keys;
+#                 operator-added keys we don't declare are left alone.
+#   - "replace" : substrate fully replaces the profile (any operator
+#                 additions are wiped on apply).
+# We default to "merge" so substrate doesn't silently undo manual
+# debug devices an operator added on the host. See README for the
+# trade-off.
+lxd_profile_strategy: merge

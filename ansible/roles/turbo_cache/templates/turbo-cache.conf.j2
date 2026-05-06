@@ -1,0 +1,165 @@
+# {{ ansible_managed }}
+#
+# nginx caching proxy: one virtual host per upstream registry. Each
+# vhost has its own proxy_cache zone on the host-bind-mounted
+# /var/cache/nginx, so cached entries survive container restarts.
+#
+# Why this shape: ADR-0017 picks nginx over specialized per-registry
+# caches (devpi/Verdaccio/etc.) for operational simplicity — one
+# config, one container, one disk. Per-port vhosts (vs Host:-header
+# routing on a single port) make traffic obvious in logs and let each
+# upstream fail independently in firewall rules. ADR-0018 explains
+# why discovery is via runner systemd Environment= rather than DNS.
+#
+# proxy_cache_lock on: when 6 runners simultaneously pull the same
+# package on a cold cache, only one upstream request fires; the
+# others wait for it. Prevents thundering-herd at first-pull.
+#
+# proxy_cache_use_stale: if upstream is down, serve stale cached
+# entries rather than failing the build. Better than the alternative
+# of "registry blip stops the whole fleet."
+
+proxy_cache_path /var/cache/nginx/npm
+                 levels=1:2
+                 keys_zone=npm:100m
+                 max_size={{ turbo_cache_npm_max_size }}
+                 inactive={{ turbo_cache_inactive }}
+                 use_temp_path=off;
+
+proxy_cache_path /var/cache/nginx/pypi
+                 levels=1:2
+                 keys_zone=pypi:100m
+                 max_size={{ turbo_cache_pypi_max_size }}
+                 inactive={{ turbo_cache_inactive }}
+                 use_temp_path=off;
+
+proxy_cache_path /var/cache/nginx/docker
+                 levels=1:2
+                 keys_zone=docker:100m
+                 max_size={{ turbo_cache_docker_max_size }}
+                 inactive={{ turbo_cache_inactive }}
+                 use_temp_path=off;
+
+# DNS resolver for upstream hostnames. nginx caches the resolved IP
+# until TTL expires; without `resolver` it would resolve once at
+# startup and never refresh, breaking on registry IP rotations.
+resolver 1.1.1.1 8.8.8.8 ipv6=off valid=300s;
+resolver_timeout 5s;
+
+# --- nginx stub_status (for nginx-prometheus-exporter) --------------
+# Localhost-only listener inside the LXC: the sidecar exporter polls
+# this and exposes Prometheus metrics on the bridge IP at
+# :{{ turbo_cache_nginx_exporter_port }}. Not reachable from the bridge — only the
+# co-located exporter process sees it.
+server {
+    listen 127.0.0.1:8081 default_server;
+    server_name _;
+
+    location = /stub_status {
+        stub_status;
+        access_log off;
+        allow 127.0.0.1;
+        deny all;
+    }
+
+    # 404 everything else; this listener exists solely for stub_status.
+    location / { return 404; }
+}
+
+# --- npm registry proxy ---------------------------------------------
+server {
+    listen {{ turbo_cache_npm_listen_port }} default_server;
+    server_name _;
+
+    access_log /var/log/nginx/npm.access.log;
+    error_log  /var/log/nginx/npm.error.log;
+
+    # Smoke-test endpoint — the verification workflow hits this before
+    # exercising actual package pulls.
+    location = /_health { return 200 "ok\n"; add_header Content-Type text/plain; }
+
+    location / {
+        proxy_pass {{ turbo_cache_npm_upstream }};
+        proxy_set_header Host registry.npmjs.org;
+        proxy_ssl_server_name on;
+        proxy_ssl_name        registry.npmjs.org;
+
+        # npm registry sends `cache-control: max-age=300` and Set-Cookie,
+        # both of which make nginx refuse to store the response. For a
+        # CI cache we want proxy_cache_valid below to be authoritative.
+        proxy_ignore_headers Cache-Control Set-Cookie Expires Vary X-Accel-Expires;
+
+        proxy_cache       npm;
+        proxy_cache_valid 200 301 302 {{ turbo_cache_valid }};
+        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+        proxy_cache_lock  on;
+
+        add_header X-Cache-Status $upstream_cache_status always;
+    }
+}
+
+# --- pypi registry proxy --------------------------------------------
+server {
+    listen {{ turbo_cache_pypi_listen_port }};
+    server_name _;
+
+    access_log /var/log/nginx/pypi.access.log;
+    error_log  /var/log/nginx/pypi.error.log;
+
+    location = /_health { return 200 "ok\n"; add_header Content-Type text/plain; }
+
+    location / {
+        proxy_pass {{ turbo_cache_pypi_upstream }};
+        proxy_set_header Host pypi.org;
+        proxy_ssl_server_name on;
+        proxy_ssl_name        pypi.org;
+
+        # Same rationale as the npm vhost above: ignore upstream
+        # cache-control hints so proxy_cache_valid is authoritative.
+        proxy_ignore_headers Cache-Control Set-Cookie Expires Vary X-Accel-Expires;
+
+        proxy_cache       pypi;
+        proxy_cache_valid 200 301 302 {{ turbo_cache_valid }};
+        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+        proxy_cache_lock  on;
+
+        add_header X-Cache-Status $upstream_cache_status always;
+    }
+}
+
+# --- docker registry mirror -----------------------------------------
+# Note: Docker registry semantics are content-addressable and can
+# require auth flows nginx-as-passthrough does not implement
+# perfectly. This vhost handles the common Docker Hub anonymous-pull
+# case and falls back to upstream on anything it doesn't understand.
+# If the smoke test reveals limitations, ADR-0017 documents the
+# fallback path (drop docker mirror, ship npm + pypi only).
+server {
+    listen {{ turbo_cache_docker_listen_port }};
+    server_name _;
+
+    access_log /var/log/nginx/docker.access.log;
+    error_log  /var/log/nginx/docker.error.log;
+
+    location = /_health { return 200 "ok\n"; add_header Content-Type text/plain; }
+
+    location / {
+        proxy_pass {{ turbo_cache_docker_upstream }};
+        proxy_set_header Host registry-1.docker.io;
+        proxy_ssl_server_name on;
+        proxy_ssl_name        registry-1.docker.io;
+
+        proxy_cache       docker;
+        proxy_cache_valid 200 301 302 {{ turbo_cache_valid }};
+        proxy_cache_use_stale error timeout updating http_500 http_502 http_503 http_504;
+        proxy_cache_lock  on;
+        proxy_cache_revalidate on;
+
+        # Docker registries return large layer blobs; raise the buffer
+        # ceiling so nginx doesn't 502 on legitimate pulls.
+        proxy_buffering on;
+        proxy_max_temp_file_size 0;
+
+        add_header X-Cache-Status $upstream_cache_status always;
+    }
+}

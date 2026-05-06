@@ -1,0 +1,56 @@
+%% Substrate vs. workload layering on app-1.
+%% See docs/decisions/0010-substrate-vs-workload-layering.md.
+flowchart TB
+    subgraph state["lxd_state.yml (single source of truth)"]
+        direction LR
+        SBR["lxd_bridges<br/>lxdbr-ci"]
+        SPR["lxd_profiles<br/>ci-base / auth-helper / ci-light / ci-heavy"]
+        SST["lxd_storage_pools_required<br/>default"]
+    end
+
+    subgraph substrate["Substrate roles (lxd-substrate.yml)"]
+        direction LR
+        H["lxd_host<br/>validate daemon"]
+        S["lxd_storage<br/>validate pools"]
+        B["lxd_bridge<br/>manage bridges + UFW"]
+        P["lxd_profile<br/>manage profiles"]
+    end
+
+    subgraph workloads["Workload roles (consume by reference)"]
+        direction LR
+        AH["github_app_auth<br/>profiles: [default, auth-helper]"]
+        RN["github_runner (Phase 3)<br/>profiles: [default, ci-light|ci-heavy]"]
+        TC["turbo_cache (Phase 4)"]
+        BOT["future: bot fleet"]
+        FOR["future: forecast.tf"]
+    end
+
+    subgraph host["app-1 (LXD daemon)"]
+        direction LR
+        BR["lxdbr-ci"]
+        PR["profiles: ci-base, auth-helper, ci-light, ci-heavy"]
+        PL["pools: default"]
+    end
+
+    state -- "drives" --> substrate
+    H --> S --> B --> P
+    substrate -- "applies" --> host
+
+    AH -- "profiles=[default, auth-helper]" --> PR
+    RN -- "profiles=[default, ci-light|ci-heavy]" --> PR
+    TC -- "profiles=[default, ci-base]" --> PR
+    BOT -. "future profile" .-> PR
+    FOR -. "future profile" .-> PR
+
+    AH -- "attaches via auth-helper profile" --> BR
+    RN -- "attaches via ci-* profile" --> BR
+
+    classDef substrateBox fill:#e6f0ff,stroke:#3366aa
+    classDef workloadBox fill:#f0f8e8,stroke:#669933
+    classDef stateBox fill:#fff4e6,stroke:#cc8833
+    classDef hostBox fill:#f4f4f4,stroke:#666
+
+    class substrate substrateBox
+    class workloads workloadBox
+    class state stateBox
+    class host hostBox

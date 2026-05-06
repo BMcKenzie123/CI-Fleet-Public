@@ -1,0 +1,36 @@
+---
+- name: Converge
+  hosts: all
+  become: true
+  pre_tasks:
+    - name: Install LXD via snap
+      ansible.builtin.shell: |
+        set -e
+        if command -v snap >/dev/null 2>&1 && snap list lxd >/dev/null 2>&1; then
+          echo ALREADY
+          exit 0
+        fi
+        apt-get update -y
+        DEBIAN_FRONTEND=noninteractive apt-get install -y snapd
+        systemctl enable --now snapd.socket
+        snap wait system seed.loaded || true
+        snap install lxd
+      register: _lxd_install
+      changed_when: "'ALREADY' not in _lxd_install.stdout"
+
+    - name: Initialise LXD with default storage pool and lxdbr0
+      ansible.builtin.command: lxd init --auto --storage-backend=dir
+      register: _lxd_init
+      changed_when: "'already' not in (_lxd_init.stderr | default(''))"
+      failed_when:
+        - _lxd_init.rc != 0
+        - "'already' not in (_lxd_init.stderr | default(''))"
+
+    - name: Install community.general so lxd_profile module is available
+      ansible.builtin.command: ansible-galaxy collection install community.general
+      changed_when: false
+      failed_when: false
+  tasks:
+    - name: Apply lxd_profile role
+      ansible.builtin.include_role:
+        name: lxd_profile

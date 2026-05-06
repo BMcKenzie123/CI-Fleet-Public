@@ -1,0 +1,113 @@
+---
+# lxd_profile: declarative LXD profiles driven by inventory.
+#
+# Strategy:
+#   1. Read current profile state (lxc profile show, parsed as YAML).
+#   2. For "merge" strategy, combine current config/devices with declared
+#      so operator-only keys are preserved. For "replace" strategy,
+#      pass declared state untouched.
+#   3. Hand the resolved state to community.general.lxd_profile, which
+#      handles create/update idempotently.
+#
+# Profile-in-use behaviour: LXD permits most config changes against an
+# in-use profile, but reducing memory below current container usage (or
+# changing a small number of other knobs) will fail. We surface the LXD
+# error untouched rather than masking it.
+
+- name: Apply config/device defaults to declared profiles
+  # The `combine` filter lets the right-hand operand win on key
+  # collision. Defaults on the left, the declared profile on the
+  # right — declared `config`/`devices`/`description` keep their
+  # values; missing ones fall back to the empty defaults so the rest
+  # of the role doesn't have to default-guard each lookup.
+  ansible.builtin.set_fact:
+    lxd_profile_resolved: >-
+      {{
+        (lxd_profile_resolved | default([]))
+        + [{'config': {}, 'devices': {}, 'description': ''}
+           | combine(item, recursive=False)]
+      }}
+  loop: "{{ lxd_profiles }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: List existing LXD profiles
+  ansible.builtin.command: lxc profile list --format=csv
+  register: lxd_profile_existing_raw
+  changed_when: false
+  check_mode: false
+
+- name: Build set of existing profile names
+  ansible.builtin.set_fact:
+    lxd_profile_existing_names: >-
+      {{
+        lxd_profile_existing_raw.stdout_lines
+        | map('split', ',')
+        | map('first')
+        | list
+      }}
+
+- name: Read current profile state for already-existing profiles
+  ansible.builtin.command: "lxc profile show {{ item.name }}"
+  loop: "{{ lxd_profile_resolved }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: lxd_profile_current
+  changed_when: false
+  check_mode: false
+  when: item.name in lxd_profile_existing_names
+
+- name: Compose merged desired state per profile
+  vars:
+    have: >-
+      {{
+        (item.0.name in lxd_profile_existing_names)
+        | ternary(
+            ((item.1.stdout | default('{}')) | from_yaml),
+            {'config': {}, 'devices': {}}
+          )
+      }}
+  ansible.builtin.set_fact:
+    lxd_profile_apply: >-
+      {{
+        lxd_profile_apply | default([]) +
+        [{
+          'name': item.0.name,
+          'description': item.0.description,
+          'config':
+            (lxd_profile_strategy == 'merge')
+            | ternary(
+                (have.config | default({})) | combine(item.0.config),
+                item.0.config
+              ),
+          'devices':
+            (lxd_profile_strategy == 'merge')
+            | ternary(
+                (have.devices | default({})) | combine(item.0.devices),
+                item.0.devices
+              ),
+        }]
+      }}
+  loop: >-
+    {{
+      lxd_profile_resolved
+      | zip(lxd_profile_current.results | default([]))
+      | list
+    }}
+  loop_control:
+    label: "{{ item.0.name }}"
+
+- name: Apply profile state via community.general.lxd_profile
+  community.general.lxd_profile:
+    name: "{{ item.name }}"
+    state: present
+    description: "{{ item.description }}"
+    config: "{{ item.config }}"
+    devices: "{{ item.devices }}"
+  loop: "{{ lxd_profile_apply | default([]) }}"
+  loop_control:
+    label: "{{ item.name }}"
+  register: lxd_profile_apply_result
+  failed_when:
+    - lxd_profile_apply_result.failed | default(false)
+    - "'in use' not in (lxd_profile_apply_result.msg | default(''))"

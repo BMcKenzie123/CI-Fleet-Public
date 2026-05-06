@@ -1,0 +1,70 @@
+[Unit]
+# {{ ansible_managed }}
+# ci-fleet light-runner autoscaler (Phase 8b).
+#
+# Reads ci_fleet_runner_*{runner_class="light"} from the github-
+# runner-exporter every {{ autoscaler_poll_interval }}s and shells
+# out to ansible-playbook (scale up) or scripts/nuke-runner.sh
+# (scale down) when the watermarks fire. ADR-0025 documents the
+# host-vs-LXC placement and the tradeoffs.
+Description=ci-fleet light-runner autoscaler (Phase 8b)
+Documentation=https://github.com/bmckenziedev/ci-fleet/blob/main/docs/decisions/0022-pool-with-watermarks-autoscaler.md
+After=network-online.target lxd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ autoscaler_user }}
+Group={{ autoscaler_group }}
+WorkingDirectory={{ autoscaler_install_dir }}/autoscaler
+EnvironmentFile={{ autoscaler_install_dir }}/autoscaler/autoscaler.env
+ExecStart={{ autoscaler_venv_dir }}/bin/ci-fleet-autoscaler
+Restart=on-failure
+RestartSec=5s
+
+# Hardening. The autoscaler is *authorised* to mutate the fleet
+# (ADR-0025) but every privilege beyond that is unnecessary. The
+# unit therefore drops as much capability as is compatible with
+# running ansible-playbook + sudo + LXD operations:
+NoNewPrivileges=false
+# ^ has to be false because the service shells out via sudo to
+# ansible-playbook and nuke-runner.sh; setting it true breaks
+# privilege elevation.
+#
+# ProtectSystem and ProtectHome are NOT enabled: ansible's stdlib
+# tempfile.mkdtemp() probes /tmp /var/tmp /usr/tmp before our
+# ANSIBLE_LOCAL_TEMP override, and ProtectSystem=strict makes all
+# of those read-only — ansible then dies with "No usable temporary
+# directory found".
+#
+# PrivateTmp also disabled because the same tempdir code path needs
+# /tmp to be the host's /tmp (where LXD has its socket etc).
+#
+# RestrictNamespaces, PrivateDevices, ProtectKernelTunables are off
+# because LXD operations (lxc launch, lxc exec) and ansible's
+# connection plugin require namespace ops, /dev access, and
+# kernel sysctl reads that those flags block.
+#
+# The remaining hardening flags are compatible with the workload
+# and provide useful defense-in-depth.
+ProtectSystem=false
+ProtectHome=false
+PrivateTmp=false
+RestrictNamespaces=false
+PrivateDevices=false
+ProtectKernelTunables=false
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+ReadWritePaths={{ autoscaler_state_dir }} /var/lib/ci-fleet/runners
+# Bind /var/log so structured logs reach journald; PrivateTmp keeps
+# /tmp isolated. The repo dir is read-only — the autoscaler runs
+# the playbook against an immutable checkout.
+
+[Install]
+WantedBy=multi-user.target

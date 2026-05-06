@@ -1,0 +1,102 @@
+---
+# End-to-end verification of the Phase 7 observability surface.
+#
+# Triggered manually (`gh workflow run observability-verify.yml`)
+# after `lxd-substrate.yml` and `observability.yml` have applied.
+# Asserts the runner-visible metrics surface and the negative cases
+# (host-only endpoints not reachable from a runner). Host-side
+# scraping is asserted at apply time by each role's
+# verification task; this workflow exists so the operator can
+# sign off on Phase 7 from the runner side before handing the
+# docs/observability/* artifacts to the monitoring team.
+
+name: Observability verification
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify-from-runner:
+    name: Reachable surfaces from a runner LXC
+    # Previous: runs-on: [self-hosted, linux, app1, light]
+    runs-on: [self-hosted, linux, light]
+    steps:
+      - name: Show runner identity (sanity)
+        run: |
+          set -euo pipefail
+          echo "host:    $(hostname)"
+          echo "ip:      $(hostname -I | tr -d '\n')"
+
+      - name: auth-helper /metrics is reachable from runners
+        # The auth-helper runs at :8080 and is already on the
+        # services allowlist for runner→helper traffic. Adding the
+        # /metrics endpoint on the same port doesn't require an
+        # allowlist update; it's the same TCP port.
+        run: |
+          set -euo pipefail
+          curl -sSf --max-time 5 http://10.50.0.5:8080/metrics \
+            | grep -q '^ci_fleet_auth_helper_token_requests_total' \
+            || { echo "FAIL: auth-helper /metrics missing ci_fleet_auth_helper_*" >&2; exit 1; }
+          echo "ok: auth-helper /metrics exposes ci_fleet_auth_helper_*"
+
+      - name: github-runner-exporter is NOT reachable from runners
+        # The runner-exporter is host-only by design (the services
+        # allowlist does not include :9200). A runner reaching it
+        # would be a misconfiguration — assert the negative.
+        run: |
+          set -euo pipefail
+          if timeout 3 bash -c 'echo > /dev/tcp/10.50.0.6/9200' 2>/dev/null; then
+            echo "FAIL: 10.50.0.6:9200 reachable from a runner; allowlist drift" >&2
+            exit 1
+          fi
+          echo "ok: runner-exporter is host-only (as expected)"
+
+      - name: turbo-cache nginx-exporter is NOT reachable from runners
+        run: |
+          set -euo pipefail
+          if timeout 3 bash -c 'echo > /dev/tcp/10.50.0.20/9113' 2>/dev/null; then
+            echo "FAIL: 10.50.0.20:9113 reachable from a runner; allowlist drift" >&2
+            exit 1
+          fi
+          echo "ok: turbo-cache nginx-exporter is host-only (as expected)"
+
+      - name: this runner's own node_exporter answers /metrics
+        # node_exporter binds 0.0.0.0:9100 inside the LXC. Probing it
+        # over loopback proves the in-LXC install is healthy; the
+        # host-side scrape uses the same port over the bridge IP.
+        run: |
+          set -euo pipefail
+          curl -sSf --max-time 5 http://127.0.0.1:9100/metrics \
+            | grep -q '^node_cpu_seconds_total' \
+            || { echo "FAIL: node_exporter not serving on this runner" >&2; exit 1; }
+          echo "ok: node_exporter on this runner is serving"
+
+  verify-handoff-artifacts:
+    name: docs/observability/* artifacts are present and valid
+    # Previous: runs-on: [self-hosted, linux, app1, light]
+    runs-on: [self-hosted, linux, light]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: file_sd_targets.json parses as JSON
+        run: |
+          set -euo pipefail
+          python3 -m json.tool docs/observability/file_sd_targets.json > /dev/null
+          echo "ok: file_sd_targets.json is valid JSON"
+
+      - name: RECOMMENDED_ALERTS.yml parses as YAML
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml,sys; yaml.safe_load(open("docs/observability/RECOMMENDED_ALERTS.yml"))'
+          echo "ok: RECOMMENDED_ALERTS.yml is valid YAML"
+
+      - name: PROMETHEUS_TARGETS.md exists and references every endpoint
+        run: |
+          set -euo pipefail
+          doc=docs/observability/PROMETHEUS_TARGETS.md
+          test -f "$doc" || { echo "FAIL: $doc missing" >&2; exit 1; }
+          for needle in "10.50.0.5:8080" "10.50.0.6:9200" "10.50.0.20:9113" ":9100"; do
+            grep -q "$needle" "$doc" \
+              || { echo "FAIL: $doc does not reference $needle" >&2; exit 1; }
+          done
+          echo "ok: PROMETHEUS_TARGETS.md references all endpoints"

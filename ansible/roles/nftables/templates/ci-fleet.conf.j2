@@ -1,0 +1,126 @@
+# {{ ansible_managed }}
+#
+# Multi-tenant workload isolation for the ci-fleet substrate (Phase
+# 8a, ADR-0021). Coexists with UFW (separate tables); UFW continues
+# to handle host-level allow rules. This file adds drop policy in
+# the FORWARD chain:
+#   - per tenant: workload bridge cannot reach isolated CIDRs and
+#     can only reach allow-listed endpoints on its services bridge;
+#   - cross-tenant: a bridge in tenant A cannot reach any bridge in
+#     tenant B, regardless of either tenant's in-tenant policy.
+#
+# Rule ordering is significant — nftables evaluates rules in order
+# and the first match wins. Specific allows go before specific
+# denies; the chain's default policy (accept) handles everything
+# unmatched, leaving NAT egress and host-level UFW rules untouched.
+
+# Idempotency: without a flush, the `table` block below is treated
+# as a series of `add` operations and repeat `nft -f` runs accumulate
+# duplicate rules. The empty stanza creates the table if it does not
+# yet exist (so `flush table` is safe on first apply); `nft -f` runs
+# the whole file as a single atomic transaction, so there is no
+# window in which the table is empty.
+table inet {{ nft_table_name }} {}
+flush table inet {{ nft_table_name }}
+
+table inet {{ nft_table_name }} {
+    chain forward {
+        type filter hook forward priority 0; policy accept;
+
+        # Connection tracking: return traffic for established or
+        # related flows is always permitted, regardless of which
+        # bridge it traverses. Without this, asymmetric flows
+        # (cross-tenant request → masqueraded reply) get dropped
+        # by the cross-tenant deny matrix on the return path.
+        # The accept is unconditional and unscoped because
+        # conntrack already knows which connections are valid;
+        # narrowing by source/dest would defeat its purpose.
+        # See ADR-0030 amendment.
+        ct state established,related accept
+
+{# ---------------------------------------------------------------- #}
+{# Per-tenant in-tenant policy. One block per workload bridge:       #}
+{#   1. drop workload → isolated CIDRs                              #}
+{#   2. accept workload → allow-listed services endpoints           #}
+{#   3. drop workload → in-tenant services bridge (catch-all)       #}
+{# Tenants without a services bridge skip step 3 — internet egress  #}
+{# falls through default-accept (NAT'd via the host).                #}
+{# ---------------------------------------------------------------- #}
+{% for wb in nft_workload_bridges %}
+        # ---- tenant: {{ wb.tenant }} (workload bridge: {{ wb.bridge_name }}) ----
+
+        # tenant {{ wb.tenant }}: workload → isolated CIDRs (prod, mgmt): DROP
+{% for cidr in wb.isolated_destinations %}
+        iifname "{{ wb.bridge_name }}" ip daddr {{ cidr }} drop
+{% endfor %}
+
+        # NOTE: peer-workload isolation ({{ wb.bridge_name }} → {{ wb.bridge_name }})
+        # is NOT enforced here. Traffic between two LXCs on the same
+        # bridge is bridged at L2 and never traverses the inet
+        # forward hook, so an `iifname == oifname` rule in this table
+        # cannot see those packets. Tracked in ADR-0014 for a future
+        # patch (bridge-family rule or br_netfilter).
+
+{% if wb.services_allowlist %}
+        # tenant {{ wb.tenant }}: workload → allow-listed services: ACCEPT
+{% for ep in wb.services_allowlist %}
+{% if ep.description is defined %}
+        # {{ ep.description }}
+{% endif %}
+        iifname "{{ wb.bridge_name }}" ip daddr {{ ep.daddr }} tcp dport {{ ep.dport }} accept
+{% endfor %}
+{% else %}
+        # tenant {{ wb.tenant }}: no services_allowlist entries.
+{% endif %}
+
+{% if wb.services_bridge_name %}
+        # tenant {{ wb.tenant }}: workload → in-tenant services bridge
+        # ({{ wb.services_bridge_name }}, anything not allow-listed above): DROP
+        iifname "{{ wb.bridge_name }}" oifname "{{ wb.services_bridge_name }}" drop
+{% else %}
+        # tenant {{ wb.tenant }} has no in-tenant services bridge;
+        # no in-tenant catch-all drop. Internet egress and cross-
+        # tenant deny are handled below.
+{% endif %}
+
+{% endfor %}
+{# ---------------------------------------------------------------- #}
+{# Cross-tenant explicit allows. One accept rule per entry across   #}
+{# tenants' `cross_tenant_allowlist` blocks. MUST render before the #}
+{# default-deny matrix below — first match wins, and these are the  #}
+{# narrow exceptions the substrate sanctions (specific src bridge,  #}
+{# specific dst IP, specific dport).                                 #}
+{# ---------------------------------------------------------------- #}
+        # ---- cross-tenant explicit allows ----
+{% if nft_cross_tenant_allows %}
+{% for a in nft_cross_tenant_allows %}
+{% if a.description %}
+        # {{ a.description }} ({{ a.src_tenant }} → {{ a.dst_tenant }})
+{% endif %}
+{% for ip in a.dst_ips %}
+        iifname "{{ a.src_bridge }}" oifname "{{ a.dst_bridge }}" ip daddr {{ ip }} tcp dport {{ a.dport }} accept
+{% endfor %}
+{% endfor %}
+{% else %}
+        # No cross-tenant exceptions declared.
+{% endif %}
+
+{# ---------------------------------------------------------------- #}
+{# Cross-tenant default-deny. One drop rule per (src_bridge,        #}
+{# dst_bridge) pair where src and dst belong to different tenants.  #}
+{# Generated automatically from `tenants` via tenant_bridge_pairs.  #}
+{# This is the structural enforcement of the multi-tenant model:    #}
+{# adding a tenant adds rules; removing a tenant removes them; an   #}
+{# operator never edits the matrix by hand.                          #}
+{# ---------------------------------------------------------------- #}
+        # ---- cross-tenant default-deny ----
+{% if nft_bridge_pairs %}
+{% for p in nft_bridge_pairs %}
+        # tenant {{ p.src_tenant }} → tenant {{ p.dst_tenant }}: DROP
+        iifname "{{ p.src_bridge }}" oifname "{{ p.dst_bridge }}" drop
+{% endfor %}
+{% else %}
+        # Single-tenant deployment — no cross-tenant pairs exist.
+{% endif %}
+    }
+}

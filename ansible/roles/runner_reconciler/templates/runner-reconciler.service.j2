@@ -1,0 +1,46 @@
+[Unit]
+# {{ ansible_managed }}
+# ci-fleet runner reconciler — Phase 8x.
+#
+# One-shot per timer tick. Polls github-runner-exporter for
+# ci_fleet_runner_online and re-applies the github_runner role on
+# any light runner that's been offline for more than the offline
+# threshold. RUNBOOK "Runner agent crashed/deregistered" has the
+# manual-recovery flow; this unit automates the common case.
+Description=ci-fleet runner reconciler (Phase 8x)
+Documentation=https://github.com/bmckenziedev/ci-fleet/blob/main/RUNBOOK.md#runner-agent-recovery
+After=network-online.target lxd.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart={{ reconciler_script_path }}
+# StandardOutput=journal so the script's JSON-line logs reach
+# journald with the unit identifier; `journalctl -u
+# ci-fleet-runner-reconciler` then gives a clean recovery audit
+# trail.
+StandardOutput=journal
+StandardError=journal
+
+# Hardening. Shells out to ansible-playbook (which uses lxc /
+# systemctl) so privilege drop is limited; matches the autoscaler
+# unit's choices.
+NoNewPrivileges=false
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+ReadWritePaths={{ reconciler_state_dir }} /run
+
+[Install]
+# No WantedBy — the timer is the install target. systemctl enable
+# on the .timer is what schedules this oneshot.

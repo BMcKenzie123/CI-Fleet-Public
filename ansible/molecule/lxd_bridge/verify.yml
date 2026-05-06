@@ -1,0 +1,78 @@
+---
+- name: Verify
+  hosts: all
+  become: true
+  tasks:
+    - name: Read declared bridge state
+      ansible.builtin.command: lxc network show lxdbr-test
+      register: _bridge_show
+      changed_when: false
+
+    - name: Parse declared bridge config
+      ansible.builtin.set_fact:
+        _bridge: "{{ _bridge_show.stdout | from_yaml }}"
+
+    - name: Bridge has expected ipv4.address
+      ansible.builtin.assert:
+        that:
+          - _bridge.config['ipv4.address'] == '10.99.0.1/24'
+
+    - name: Bridge has expected dns.mode and dns.domain
+      ansible.builtin.assert:
+        that:
+          - _bridge.config['dns.mode'] == 'managed'
+          - _bridge.config['dns.domain'] == 'test.lxd'
+
+    - name: firewall_zone stored as user.firewall_zone
+      ansible.builtin.assert:
+        that:
+          - _bridge.config['user.firewall_zone'] == 'test'
+
+    # Drift correction: mutate one config field out-of-band, re-apply,
+    # confirm the role corrects it. This is what catches the
+    # "changed-on-every-run" symptom flagged in the Phase 2 spec.
+    - name: Drift the dns.mode field out-of-band
+      ansible.builtin.command: lxc network set lxdbr-test dns.mode none
+      changed_when: true
+
+    - name: Re-apply lxd_bridge role
+      ansible.builtin.include_role:
+        name: lxd_bridge
+
+    - name: Re-read bridge config
+      ansible.builtin.command: lxc network show lxdbr-test
+      register: _bridge_show2
+      changed_when: false
+
+    - name: Drift was corrected
+      ansible.builtin.assert:
+        that:
+          - (_bridge_show2.stdout | from_yaml).config['dns.mode'] == 'managed'
+
+    # UFW integration: install ufw, force-enable firewall management,
+    # re-run, assert the role didn't fail.
+    - name: Install UFW
+      ansible.builtin.package:
+        name: ufw
+        state: present
+
+    - name: Enable UFW (force, no prompt)
+      ansible.builtin.command: ufw --force enable
+      register: _ufw_enable
+      changed_when: "'enabled' in (_ufw_enable.stdout | lower)"
+
+    - name: Re-run role with firewall management on
+      ansible.builtin.include_role:
+        name: lxd_bridge
+      vars:
+        lxd_bridge_manage_firewall: true
+
+    - name: Assert UFW lists allow rules on lxdbr-test
+      ansible.builtin.command: ufw status
+      register: _ufw_status
+      changed_when: false
+
+    - name: UFW allow rules are present on the bridge
+      ansible.builtin.assert:
+        that:
+          - "'lxdbr-test' in _ufw_status.stdout"

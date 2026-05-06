@@ -1,0 +1,20 @@
+---
+galaxy_info:
+  role_name: github_actions_exporter
+  author: ci-fleet
+  description: Deploy the github-runner-exporter that polls GitHub for runner state and exposes ci_fleet_runner_* Prometheus metrics.
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+  galaxy_tags:
+    - monitoring
+    - github
+
+# The exporter has its own LXC with its own bind-mounted App key. It
+# does not depend on auth-helper running — the two services share the
+# same host App key but issue separate installation tokens, and a
+# failure in one does not cascade to the other (ADR-0019).
+dependencies: []

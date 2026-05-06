@@ -1,0 +1,44 @@
+---
+# LXD substrate apply.
+#
+# Brings the LXD layer (bridges, profiles, storage) into the state
+# declared in group_vars/lxd_hosts/tenants.yml. Idempotent — re-runs
+# against an already-correct host should report 0 changed.
+#
+# Runs roles in dependency order:
+#   lxd_host    → validate daemon is installed/initialised/usable
+#   lxd_storage → validate required pools exist (does not create)
+#   lxd_bridge  → manage declared bridges + UFW rules
+#   lxd_profile → manage declared profiles (must come after bridges
+#                 since profiles reference parent bridges)
+#   nftables    → render the inet ci_fleet workload-isolation table
+#                 (per-tenant policy + cross-tenant default-deny).
+#                 Runs last because the rendered rules reference the
+#                 bridge interface names declared in lxd_bridges; the
+#                 interfaces must exist before the ruleset loads.
+#                 become: true is set per-role since the rest of the
+#                 substrate runs as the operator (LXD socket via group
+#                 membership), but nftables operations need root.
+#                 Role was named nftables_ci through Phase 7; renamed
+#                 in Phase 8a (ADR-0021) to reflect multi-tenant scope.
+#
+# This playbook is workload-agnostic. Workload playbooks (auth-helper,
+# runners) consume substrate-declared profiles by reference and run
+# AFTER substrate has been applied at least once.
+- name: LXD substrate
+  hosts: lxd_hosts
+  connection: local
+  become: false
+  tags: [lxd-substrate]
+  roles:
+    - role: lxd_host
+      tags: [lxd-host]
+    - role: lxd_storage
+      tags: [lxd-storage]
+    - role: lxd_bridge
+      tags: [lxd-bridge]
+    - role: lxd_profile
+      tags: [lxd-profile]
+    - role: nftables
+      tags: [nftables]
+      become: true

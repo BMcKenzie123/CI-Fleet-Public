@@ -1,0 +1,37 @@
+---
+# Prometheus scrape configs for ci-fleet.
+#
+# Phase 7 makes file_sd_configs the authoritative scrape source (see
+# docs/observability/PROMETHEUS_TARGETS.md and ADR-0020). The example
+# below uses the file_sd target list shipped at
+# docs/observability/file_sd_targets.json.
+#
+# This file is advisory. Drop it into your Prometheus's
+# scrape_config_files: include or merge into prometheus.yml; tune to
+# match your existing layout.
+
+scrape_configs:
+  - job_name: ci-fleet
+    # Service exporters (auth-helper, github-runner-exporter,
+    # turbo-cache nginx-exporter). Each entry in the file carries
+    # its own `service` label.
+    scrape_interval: 15s
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/ci-fleet/file_sd_targets.json
+    relabel_configs:
+      - source_labels: [job]
+        regex: ci-fleet
+        action: keep
+
+  - job_name: ci-fleet-node
+    # Every LXC's node_exporter + the host's apt-installed exporter.
+    # Same target file; the entries with job=ci-fleet-node match.
+    scrape_interval: 15s
+    file_sd_configs:
+      - files:
+          - /etc/prometheus/ci-fleet/file_sd_targets.json
+    relabel_configs:
+      - source_labels: [job]
+        regex: ci-fleet-node
+        action: keep

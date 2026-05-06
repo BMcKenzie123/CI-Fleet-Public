@@ -1,0 +1,43 @@
+---
+# Single-runner targeted apply, invoked by the host autoscaler when
+# scale-up fires (Phase 8b). Reuses the github_runner role unchanged
+# from Phase 4 — the role accepts runner_name / runner_profile /
+# runner_labels via vars and is already idempotent on re-runs.
+#
+# The autoscaler invokes this as:
+#   sudo -n /usr/bin/ansible-playbook -i <inventory> \
+#       autoscaler-create-runner.yml \
+#       -e autoscaler_runner_name=runner-light-NN \
+#       -e autoscaler_runner_profile=ci-light \
+#       -e autoscaler_runner_labels=...
+#
+# Operators can also call it manually to force a scale event for
+# debugging — see RUNBOOK "How to force a scale event".
+
+- name: Create one CI light runner (autoscaler-driven)
+  hosts: app1
+  connection: local
+  become: true
+  tags: [autoscaler]
+  tasks:
+    - name: Validate autoscaler-create-runner inputs
+      ansible.builtin.assert:
+        that:
+          - autoscaler_runner_name is defined
+          - autoscaler_runner_name is match('^runner-light-[0-9]{2,3}$')
+          - autoscaler_runner_profile is defined
+          - autoscaler_runner_profile == 'ci-light'
+          - autoscaler_runner_labels is defined
+        fail_msg: >-
+          autoscaler-create-runner requires
+          autoscaler_runner_name (matching ^runner-light-NN$),
+          autoscaler_runner_profile=ci-light, and
+          autoscaler_runner_labels — invoked from autoscaler/actions.py.
+
+    - name: Apply github_runner role for the single named runner
+      ansible.builtin.include_role:
+        name: github_runner
+      vars:
+        runner_name: "{{ autoscaler_runner_name }}"
+        runner_profile: "{{ autoscaler_runner_profile }}"
+        runner_labels: "{{ autoscaler_runner_labels }}"

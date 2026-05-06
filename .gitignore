@@ -1,0 +1,45 @@
+# Ansible / runner state
+*.retry
+.ansible/
+ansible/roles/*/molecule/*/.molecule/
+
+# Vault & secrets
+*.vault
+*.age
+age-keys.txt
+*.pem
+*.key
+secrets/
+.env
+.env.*
+!.env.example
+
+# The encrypted vault file IS committed (its contents are ansible-vault
+# AES256 ciphertext). A pre-commit hook rejects any vault.yml that
+# does not start with `$ANSIBLE_VAULT;` to prevent accidental plaintext
+# commits. The `.example` template documents required keys for
+# operators bootstrapping a new environment.
+
+# GitHub Actions runner state (if any local install ever runs here)
+.runner/
+_work/
+_diag/
+
+# Python (auth-helper)
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+dist/
+build/
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo

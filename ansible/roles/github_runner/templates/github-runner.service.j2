@@ -1,0 +1,38 @@
+# {{ ansible_managed }}
+[Unit]
+Description=ci-fleet ephemeral GitHub Actions runner ({{ runner_name }})
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{ runner_user }}
+Group={{ runner_user }}
+WorkingDirectory={{ runner_install_dir }}
+
+Environment=AUTH_HELPER_URL={{ runner_auth_helper_url }}
+Environment=RUNNER_NAME={{ runner_name }}
+Environment=RUNNER_LABELS={{ runner_labels }}
+Environment=RUNNER_ORG_URL={{ runner_org_url }}
+Environment=RUNNER_RUNNERGROUP={{ runner_runnergroup }}
+Environment=RUNNER_INSTALL_DIR={{ runner_install_dir }}
+
+# Turbo-cache discovery (NPM_CONFIG_REGISTRY / PIP_INDEX_URL /
+# PIP_TRUSTED_HOST) is NOT set here. Vars set via systemd Environment=
+# reach the runner agent process but the agent does not propagate
+# arbitrary host env into the per-job subprocess where `npm install`
+# and `pip install` run. The supported propagation point is
+# {{ runner_install_dir }}/.env, rendered by the role from
+# templates/runner.env.j2. See ADR-0018.
+
+ExecStart=/usr/bin/env bash {{ runner_lifecycle_script }}
+
+# Ephemeral lifecycle: every successful run exits 0 after one job.
+# Restart=always re-runs the lifecycle script, which fetches a fresh
+# token and re-registers. RestartSec keeps a tight loop from hammering
+# auth-helper or the GitHub API on persistent failures.
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,5 @@
+---
+# List of pools that substrate consumers expect to find on the host.
+# Each entry is a dict with at minimum a `name`. Pools are not created
+# by this role — see ADR-0010 and the role README for the rationale.
+lxd_storage_pools_required: []

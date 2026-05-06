@@ -1,0 +1,99 @@
+---
+# github_runner — install and supervise an ephemeral GitHub Actions runner
+# inside its own LXD container. One container per runner; one systemd
+# unit per container. The unit re-execs ./run.sh after each ephemeral
+# job, fetching a fresh registration token from auth-helper at every
+# (re)start.
+#
+# Defaults are written assuming the substrate-declared `ci-light` profile
+# (see group_vars/lxd_hosts/tenants.yml). Phase 4 generalises by
+# letting `runner_profile` flip class — `ci-heavy` flips
+# `runner_needs_docker` on, which installs Docker inside the LXC.
+
+# Per-runner identity (caller MUST set runner_name; rest have sensible
+# defaults). The same role is used in Phase 4 to deploy a fleet by
+# calling it once per runner with name + profile overridden.
+runner_name: runner-light-01
+runner_profile: ci-light
+
+# Whether Docker should be installed inside the runner LXC. Flipped on
+# automatically for ci-heavy (which has security.nesting=true in the
+# substrate profile, the kernel-side prerequisite for Docker-in-LXD);
+# leave it false for ci-light (no nesting, can't run Docker anyway).
+# Override explicitly per-runner to opt a non-heavy profile in or out.
+runner_needs_docker: "{{ runner_profile == 'ci-heavy' }}"
+
+# LXD profiles applied to the runner container. The substrate-declared
+# `ci-light` (or `ci-heavy`) profile owns CPU/RAM caps and bridge
+# attachment; we tack it onto `default` (which the LXD daemon's `lxd
+# init` step established as the catch-all). The runner container does
+# NOT receive the `auth-helper` profile, so it never sees the App
+# private key — the runner can only ever obtain short-lived
+# registration tokens via the auth-helper HTTP endpoint.
+runner_profiles: "{{ ['default', runner_profile] }}"
+
+# Registration parameters. These flow into both the systemd unit
+# (Environment=) and the smoke-test verification step.
+runner_labels: "self-hosted,linux,app1,light"
+runner_runnergroup: "Default"
+runner_org_url: "https://github.com/{{ github_org }}"
+runner_auth_helper_url: "http://{{ auth_helper_ip }}:{{ auth_helper_port }}"
+
+# Turbo-cache discovery (Phase 6, ADR-0018). The systemd unit exports
+# these as Environment= directives so npm and pip pick them up
+# automatically inside every job step. Workflows that need to bypass
+# the cache (e.g. testing upstream directly) can override these in
+# their own steps; the env-var defaults are not authoritative.
+runner_npm_registry_url: "http://{{ turbo_cache_ip }}:{{ turbo_cache_npm_port }}"
+runner_pip_index_url: "http://{{ turbo_cache_ip }}:{{ turbo_cache_pypi_port }}/simple/"
+runner_pip_trusted_host: "{{ turbo_cache_ip }}"
+
+# Docker registry mirror for heavy runners. Configured in
+# /etc/docker/daemon.json inside the LXC; the daemon falls back to
+# upstream when the mirror cannot satisfy a pull, so a cache outage
+# slows but does not break Docker pulls. The HTTP cache URL is
+# declared `insecure-registries` so dockerd accepts plain HTTP on
+# the internal services bridge.
+runner_docker_registry_mirror: "http://{{ turbo_cache_ip }}:{{ turbo_cache_docker_port }}"
+runner_docker_insecure_registry: "{{ turbo_cache_ip }}:{{ turbo_cache_docker_port }}"
+
+# Pinned actions-runner release. Bumping these is a deliberate PR.
+# The SHA256 must match the linux-x64 tarball published at
+# https://github.com/actions/runner/releases/tag/v<runner_actions_version>
+# — the role refuses to extract a tarball whose hash doesn't match.
+# Source of truth is group_vars/all/vars.yml (`runner_version` /
+# `runner_sha256`); these defaults exist so molecule and unit-style
+# overrides work without re-declaring inventory.
+runner_actions_version: "{{ runner_version }}"
+runner_actions_arch: "linux-x64"
+runner_actions_sha256: "{{ runner_sha256 }}"
+runner_actions_tarball: "actions-runner-{{ runner_actions_arch }}-{{ runner_actions_version }}.tar.gz"
+runner_actions_url: >-
+  https://github.com/actions/runner/releases/download/v{{ runner_actions_version }}/{{ runner_actions_tarball }}
+
+# In-container layout.
+runner_install_dir: /opt/actions-runner
+runner_lifecycle_dir: /opt/runner
+runner_lifecycle_script: "{{ runner_lifecycle_dir }}/lifecycle.sh"
+runner_user: runner
+runner_systemd_unit: github-runner.service
+
+# Base image source — match auth-helper for cache reuse.
+lxd_image_server: "https://cloud-images.ubuntu.com/releases"
+lxd_image_protocol: "simplestreams"
+lxd_image_alias: "noble"
+
+# Extra apt packages to install inside the runner LXC during
+# actions-runner provisioning. Default empty preserves the
+# original Phase 4 behavior. Used by the bot-deploy runner
+# (Phase 8x, ADR-0030) to install ansible alongside the
+# actions-runner agent so the runner can apply autobot-fork-of-
+# fork's playbooks against bot LXCs over SSH.
+runner_extra_packages: []
+
+# Verification: poll for the runner to register itself with GitHub.
+# We can't ask GitHub directly without auth, so we tail the runner's
+# own log for the "Listening for Jobs" sentinel — the same line
+# `./run.sh` prints once it's connected to the Actions service.
+runner_register_retries: 30
+runner_register_delay: 2

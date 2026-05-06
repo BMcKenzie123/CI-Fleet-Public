@@ -1,0 +1,50 @@
+---
+# Container layout. The substrate-declared `github-runner-exporter`
+# profile (group_vars/lxd_hosts/tenants.yml) owns the bridge
+# attachment, raw.idmap, static IP, and App key bind-mount. This role
+# only declares the workload-specific source bind-mount (operator's
+# repo checkout) on top.
+runner_exporter_container: github-runner-exporter
+runner_exporter_listen_address: "{{ runner_exporter_ip }}"
+runner_exporter_listen_port: "{{ runner_exporter_port }}"
+
+# Base image source. Match auth-helper / runners for cache reuse.
+lxd_image_server: "https://cloud-images.ubuntu.com/releases"
+lxd_image_protocol: "simplestreams"
+lxd_image_alias: "noble"
+
+# LXD profiles applied to the exporter container. The
+# `github-runner-exporter` profile is substrate-declared and owns the
+# bridge attachment, raw.idmap, and App key bind-mount.
+runner_exporter_profiles: ["default", "github-runner-exporter"]
+
+# Host paths.
+runner_exporter_host_key_path: /etc/ci-fleet/gh-app.pem
+runner_exporter_host_state_dir: /var/lib/ci-fleet/github-runner-exporter
+
+# In-container paths.
+runner_exporter_container_key_path: /app/keys/gh-app.pem
+
+# Local source for the image build (built inside the LXC by docker, which
+# reads this directory via an LXC bind mount at /opt/exporter-src).
+runner_exporter_source_dir: "{{ playbook_dir }}/../../github-runner-exporter"
+
+# Image tag inside the container.
+runner_exporter_image_tag: "ci-fleet/github-runner-exporter:local"
+
+# Polling cadence. 30s gives near-real-time visibility while staying
+# well under the GitHub App rate limit (5000 req/h).
+runner_exporter_poll_interval_seconds: 30
+
+# Health check.
+runner_exporter_health_url: "http://{{ runner_exporter_listen_address }}:{{ runner_exporter_listen_port }}/healthz"
+runner_exporter_metrics_url: "http://{{ runner_exporter_listen_address }}:{{ runner_exporter_listen_port }}/metrics"
+runner_exporter_health_retries: 12
+runner_exporter_health_delay: 5
+
+# Required runtime config — typically supplied via vault.yml + vars.yml.
+# Uses the same App credentials as auth-helper; both services issue
+# their own short-lived installation tokens from the same host key.
+runner_exporter_app_id: "{{ github_app_id }}"
+runner_exporter_installation_id: "{{ github_installation_id }}"
+runner_exporter_org_name: "{{ github_org_name }}"

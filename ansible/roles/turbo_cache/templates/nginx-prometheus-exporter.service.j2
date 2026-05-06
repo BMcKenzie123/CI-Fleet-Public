@@ -1,0 +1,32 @@
+# {{ ansible_managed }}
+[Unit]
+Description=nginx-prometheus-exporter (turbo-cache sidecar)
+Documentation=https://github.com/nginxinc/nginx-prometheus-exporter
+After=network-online.target nginx.service
+Wants=network-online.target
+Requires=nginx.service
+
+[Service]
+Type=simple
+User={{ turbo_cache_nginx_exporter_user }}
+Group={{ turbo_cache_nginx_exporter_user }}
+ExecStart={{ turbo_cache_nginx_exporter_install_dir }}/nginx-prometheus-exporter \
+    --nginx.scrape-uri={{ turbo_cache_stub_status_url }} \
+    --web.listen-address=:{{ turbo_cache_nginx_exporter_listen_port }}
+
+Restart=on-failure
+RestartSec=5s
+
+# Hardening — exporter only reads stub_status over HTTP and binds a
+# socket; it has no business touching the filesystem.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LockPersonality=true
+RestrictNamespaces=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

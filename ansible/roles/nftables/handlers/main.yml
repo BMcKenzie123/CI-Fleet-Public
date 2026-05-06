@@ -1,0 +1,13 @@
+---
+# Intentionally empty.
+#
+# Earlier revisions reloaded nftables.service when the ci_fleet
+# ruleset changed. That handler destroyed UFW's iptables-nft rules
+# and LXD's NAT table, because `systemctl reload nftables` rebuilds
+# the live ruleset from /etc/nftables.conf + /etc/nftables.d/*.conf
+# only. UFW and LXD program their rules at runtime via separate
+# tables and lose them on reload.
+#
+# The role now applies its own table directly with `nft -f` from
+# tasks/main.yml, which adds-or-replaces the `inet ci_fleet` table
+# without touching any other table in the running ruleset.

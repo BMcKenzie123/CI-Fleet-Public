@@ -1,0 +1,17 @@
+---
+galaxy_info:
+  role_name: lxd_storage
+  author: ci-fleet
+  description: Validate LXD storage pools required by substrate consumers.
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - jammy
+        - noble
+  galaxy_tags:
+    - lxd
+    - storage
+
+dependencies: []

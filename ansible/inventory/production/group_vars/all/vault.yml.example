@@ -1,0 +1,19 @@
+---
+# Example vault contents. The real vault.yml is created by
+# scripts/seed-vault.sh and must be encrypted with `ansible-vault` before
+# any commit. The .gitignore excludes vault.yml from the working tree to
+# prevent accidental plaintext commits.
+#
+# Required keys:
+#
+#   github_app_id:                <numeric App id from GitHub UI>
+#   github_app_installation_id:   <numeric installation id>
+#   github_app_private_key:       <PEM contents of the App private key>
+#
+# To seed for the first time:
+#
+#   ./scripts/seed-vault.sh
+#
+# To rotate the App key:
+#
+#   ./scripts/rotate-app-key.sh /path/to/new-key.pem

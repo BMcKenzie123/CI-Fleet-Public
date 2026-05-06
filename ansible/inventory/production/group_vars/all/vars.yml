@@ -1,0 +1,62 @@
+---
+# Non-secret defaults shared by every host.
+# Secret values live alongside this file in vault.yml (encrypted).
+# These keys reference vault.yml so the actual IDs only ever appear in
+# the encrypted file; the unencrypted half references them by name.
+#
+# Tenant-specific lists (bridges, profiles, isolation policy, instance
+# lists) live under `tenants` in
+# group_vars/lxd_hosts/tenants.yml — see ADR-0021. This file keeps
+# only cross-cutting scalars and pins.
+
+github_app_id: "{{ vault_github_app_id }}"
+github_installation_id: "{{ vault_github_installation_id }}"
+github_org_name: "{{ vault_github_org_name }}"
+
+# Backwards compatibility for roles still using `github_org`.
+github_org: "{{ vault_github_org_name }}"
+github_runner_group: default
+
+# CI bridge identity. Kept at the all-scope so `github_app_auth`
+# (which binds the auth-helper to a specific bridge by name) doesn't
+# have to walk the tenants dict at apply time. The value is the
+# services-role bridge of the ci tenant; if the ci tenant moves
+# bridges, this must be updated in lockstep.
+ci_bridge_name: lxdbr-ci
+
+# Reserved addresses on the CI services bridge.
+auth_helper_ip: 10.50.0.5
+auth_helper_port: 8080
+
+# github-runner-exporter (Phase 7, ADR-0019): a small FastAPI service
+# in its own LXC that polls GitHub's Actions runners API every 30s and
+# exposes ci_fleet_runner_* metrics. Separate from auth-helper so a
+# bug in token issuance doesn't take runner visibility down with it.
+runner_exporter_ip: 10.50.0.6
+runner_exporter_port: 9200
+
+# Per-component metrics ports (Phase 7). node_exporter is the same on
+# every LXC and on the host; the nginx exporter is a sidecar inside
+# the turbo-cache LXC.
+node_exporter_port: 9100
+turbo_cache_nginx_exporter_port: 9113
+
+# Turbo-cache: one nginx LXC, one virtual host per upstream registry.
+# Each port is a distinct nftables allow rule so traffic is easy to
+# identify in logs. See ADR-0017 for the choice of nginx-with-multiple-
+# vhosts over specialized per-registry tools, and ADR-0018 for the
+# decision to expose three ports rather than route by Host: header.
+turbo_cache_ip: 10.50.0.20
+turbo_cache_npm_port: 3001
+turbo_cache_pypi_port: 3002
+turbo_cache_docker_port: 3003
+
+# Phase 8x: deploy tenant constants. The bot-deploy runner LXC lives
+# on lxdbr-deploy at this static IP; nftables uses it as the source
+# selector for the cross-tenant SSH allow rule into the bots tenant.
+deploy_bridge_name: lxdbr-deploy
+bot_deploy_runner_ip: 10.50.3.10
+
+# Pinned versions. Bump via PR; CI runs molecule against the new version.
+runner_version: "2.319.1"
+runner_sha256: "3f6efb7488a183e291fc2c62876e14c9ee732864173734facc85a1bfb1744464"

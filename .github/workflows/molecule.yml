@@ -1,0 +1,40 @@
+---
+# Phase 0: roles are debug-only stubs, so molecule against them only
+# tests that ansible-playbook can run a debug task — wasteful, and the
+# scenarios will need rewrites when real implementations land. This
+# workflow is therefore manual-only for Phase 0. As each role's real
+# implementation lands (Phases 1-6), it adds itself to the matrix and
+# the trigger flips back to pull_request gating.
+
+name: molecule
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: "Molecule scenario to run (must exist under ansible/molecule/)"
+        required: true
+        default: github_runner
+
+permissions:
+  contents: read
+
+jobs:
+  molecule:
+    # Previous: runs-on: ubuntu-latest
+    runs-on: [self-hosted, linux, heavy]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          pip install ansible-core molecule 'molecule-plugins[docker]' docker
+          ansible-galaxy collection install -r ansible/requirements.yml
+      - name: Test scenario ${{ inputs.scenario }}
+        working-directory: ansible
+        env:
+          ANSIBLE_ROLES_PATH: ${{ github.workspace }}/ansible/roles
+        run: molecule test -s ${{ inputs.scenario }}

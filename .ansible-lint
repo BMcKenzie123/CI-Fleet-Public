@@ -1,0 +1,50 @@
+---
+# ansible-lint configuration.
+#
+# Phase 0 sets up the linter against scaffolding only — every role
+# tasks/main.yml is a debug stub. Several rules apply to real
+# implementations and would force premature naming/architecture
+# decisions if enforced now. Each `skip_list` entry below names the
+# phase that re-enables it.
+
+profile: min
+
+# Where to search for project files. Roots are relative to the repo root
+# (which is where ansible-lint is invoked from in CI).
+exclude_paths:
+  - .git/
+  - .github/
+
+# Roles live under ansible/roles. Without this, syntax-check can't
+# resolve `roles:` entries in playbooks because ansible-lint doesn't
+# read ansible/ansible.cfg by default when invoked from the repo root.
+kinds:
+  - playbook: "ansible/playbooks/*.yml"
+  - tasks: "ansible/roles/*/tasks/*.yml"
+  - vars: "ansible/inventory/**/*.yml"
+  - vars: "ansible/roles/*/defaults/*.yml"
+  - meta: "ansible/roles/*/meta/main.yml"
+  - handlers: "ansible/roles/*/handlers/*.yml"
+
+skip_list:
+  # Roles are scaffolds in Phase 0. Variable names will be role-prefixed
+  # as each role's real implementation lands (Phases 1-6 per the README).
+  - var-naming[no-role-prefix]
+
+# ansible-lint runs from the repo root and doesn't read ansible/ansible.cfg
+# by default, so it can't resolve `roles:` references in playbooks under
+# ansible/playbooks/. Listing them here as mocked roles satisfies the
+# unskippable syntax-check rule without forcing the playbooks to inline
+# the full role path.
+mock_roles:
+  - lxd_host
+  - lxd_storage
+  - lxd_bridge
+  - lxd_profile
+  - lxd_container
+  - nftables_ci
+  - github_app_auth
+  - github_runner
+  - turbo_cache
+  - node_exporter
+  - github_actions_exporter

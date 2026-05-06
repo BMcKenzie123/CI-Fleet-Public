@@ -1,0 +1,20 @@
+[Unit]
+# {{ ansible_managed }}
+Description=ci-fleet runner reconciler timer (Phase 8x)
+Documentation=https://github.com/bmckenziedev/ci-fleet/blob/main/RUNBOOK.md#runner-agent-recovery
+
+[Timer]
+# OnBootSec gives the host time to settle (lxd up, network up) before
+# the first tick — the exporter scrape would error otherwise. After
+# that, OnUnitActiveSec drives the cadence; AccuracySec=30s is enough
+# precision for a 5-minute interval and lets systemd batch the wake-up.
+OnBootSec=2min
+OnUnitActiveSec={{ reconciler_interval }}
+AccuracySec=30s
+# If the host was off when a tick was scheduled, run once on boot
+# rather than firing every missed tick at once.
+Persistent=true
+Unit={{ reconciler_service_name }}.service
+
+[Install]
+WantedBy=timers.target

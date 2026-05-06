@@ -1,0 +1,28 @@
+# {{ ansible_managed }}
+# Restricted sudoers for the {{ autoscaler_user }} user.
+#
+# The autoscaler runs as a dedicated unprivileged user but needs to
+# invoke ansible-playbook (which runs lxc / systemctl as root inside
+# the playbook) and scripts/nuke-runner.sh. Granting full NOPASSWD
+# would defeat the point of the dedicated user, so we whitelist the
+# specific binaries with the specific arguments the autoscaler is
+# allowed to pass. ADR-0025 documents the trade-off.
+#
+# The patterns below intentionally pin:
+#   - the inventory directory: only the production inventory is
+#     reachable from this account.
+#   - the playbook paths: only autoscaler-create-runner.yml and
+#     observability.yml --tags prometheus-targets are runnable.
+#   - the nuke-runner.sh script: arbitrary scripts beneath
+#     {{ autoscaler_install_dir }}/scripts/ are NOT in scope.
+#
+# `visudo -cf` is run by the role before the file lands; a syntax
+# error here would lock everyone out of sudo on the host.
+
+Cmnd_Alias CIFLEET_AS_CREATE = {{ autoscaler_ansible_playbook_bin }} -i {{ autoscaler_inventory_dir }} {{ autoscaler_install_dir }}/ansible/playbooks/autoscaler-create-runner.yml *
+Cmnd_Alias CIFLEET_AS_TARGETS = {{ autoscaler_ansible_playbook_bin }} -i {{ autoscaler_inventory_dir }} {{ autoscaler_install_dir }}/ansible/playbooks/observability.yml --tags prometheus-targets *
+Cmnd_Alias CIFLEET_AS_NUKE = {{ autoscaler_nuke_runner_script }} runner-light-*
+
+{{ autoscaler_user }} ALL=(root) NOPASSWD: CIFLEET_AS_CREATE, CIFLEET_AS_TARGETS, CIFLEET_AS_NUKE
+
+Defaults:{{ autoscaler_user }} env_keep += "ANSIBLE_NOCOWS ANSIBLE_FORCE_COLOR ANSIBLE_VAULT_PASSWORD_FILE ANSIBLE_LOCAL_TEMP ANSIBLE_HOME HOME GH_TOKEN CI_FLEET_ORG"

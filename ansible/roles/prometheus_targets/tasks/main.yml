@@ -1,0 +1,86 @@
+---
+# Generate docs/observability/file_sd_targets.json from inventory.
+#
+# Phase 7 is handoff-only (ADR-0020): this role does NOT configure
+# any Prometheus instance. It writes a JSON file inside the repo;
+# the monitoring team copies that file into their Prometheus's
+# file_sd_configs directory. Re-running the role on inventory or
+# fleet changes regenerates the artifact; the integration team's
+# Prometheus picks up the new targets within ~30s of the file write
+# (file_sd polls in the background).
+#
+# Phase 8a (ADR-0021): generalised from "runner LXCs" to "every
+# tenant's workload-instance LXCs". The role discovers each
+# tenant's instances by querying `lxc list` once and matching names
+# against the union of `runners | map(name)` and
+# `bots | map(name)`. Each match becomes a target tagged with its
+# `tenant` label so the monitoring team can split the scrape pool
+# in their dashboards.
+
+- name: Discover all workload LXC IPs (lxc list, JSON output)
+  ansible.builtin.command: lxc list --format=json
+  register: _lxc_list
+  changed_when: false
+  check_mode: false
+
+- name: Build {tenant, name, ip} list of ci-tenant runner targets
+  # ``community.general.json_query`` evaluates a JMESPath expression
+  # against the parsed `lxc list` output. Pulling out eth0's first
+  # IPv4 keeps the query robust to LXCs that haven't booted yet (no
+  # eth0 yet → no entry → silently dropped from the targets file).
+  # On a healthy fleet every declared instance has an IP and appears
+  # in the list.
+  ansible.builtin.set_fact:
+    prometheus_targets_runner_targets: >-
+      {{
+        _lxc_list.stdout
+        | from_json
+        | community.general.json_query(
+            '[?contains(`' + (runners | map(attribute='name') | list | to_json) + '`, name)].{name: name, ip: state.network.eth0.addresses[?family==`inet`].address | [0]}'
+          )
+        | rejectattr('ip', 'equalto', None)
+        | list
+      }}
+
+- name: Build {tenant, name, ip} list of bots-tenant targets
+  # Mirrors the runner discovery above. Empty `bots` list (e.g. a
+  # CI-only deployment where the operator hasn't added the bots
+  # tenant yet) yields an empty match set; the template's
+  # `if prometheus_targets_bot_targets` branch then emits a
+  # placeholder entry so the targets file shape is stable.
+  ansible.builtin.set_fact:
+    prometheus_targets_bot_targets: >-
+      {{
+        _lxc_list.stdout
+        | from_json
+        | community.general.json_query(
+            '[?contains(`' + (bots | default([]) | map(attribute='name') | list | to_json) + '`, name)].{name: name, ip: state.network.eth0.addresses[?family==`inet`].address | [0]}'
+          )
+        | rejectattr('ip', 'equalto', None)
+        | list
+      }}
+
+- name: Ensure docs/observability output directory exists
+  ansible.builtin.file:
+    path: "{{ prometheus_targets_output_path | dirname }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Render file_sd_targets.json
+  ansible.builtin.template:
+    src: file_sd_targets.json.j2
+    dest: "{{ prometheus_targets_output_path }}"
+    owner: root
+    group: root
+    mode: "0644"
+  register: _targets_rendered
+
+- name: Validate generated JSON parses
+  # Belt-and-suspenders: a syntax error in the template would
+  # silently produce broken JSON that Prometheus refuses on next
+  # reload. Parse it back here so the apply fails loud.
+  ansible.builtin.command: "python3 -m json.tool {{ prometheus_targets_output_path }}"
+  changed_when: false
+  check_mode: false

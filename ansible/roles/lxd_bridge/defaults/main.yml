@@ -1,0 +1,19 @@
+---
+# List of bridges substrate manages on this host. Each entry follows the
+# bridge spec documented in README.md. Substrate manages substrate-declared
+# bridges only — pre-existing bridges (e.g. lxdbr0, walled-garden) are
+# left untouched.
+lxd_bridges: []
+
+# Per-bridge defaults applied when an inventory entry omits the field.
+# Match Phase 1's manual setup so the first apply against app-1 is a no-op.
+lxd_bridge_defaults:
+  ipv4_nat: true
+  ipv4_dhcp: false
+  ipv6_address: "none"
+  dns_mode: "none"
+
+# Whether to apply UFW allow rules for each managed bridge. The role
+# auto-detects UFW; this knob lets operators force-skip the firewall
+# step (e.g. when running under a custom nftables stack already).
+lxd_bridge_manage_firewall: true

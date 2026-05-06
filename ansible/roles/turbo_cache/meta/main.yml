@@ -1,0 +1,21 @@
+---
+galaxy_info:
+  role_name: turbo_cache
+  author: ci-fleet
+  description: Deploy nginx caching proxy for npm, pypi, and docker registries.
+  license: TBD
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+  galaxy_tags:
+    - ci
+    - cache
+    - nginx
+
+# turbo-cache has its own LXC lifecycle (one named container, one
+# substrate-declared profile, one host bind-mount). It does not use
+# the generic lxd_container role, which is shaped for ephemeral
+# runner containers.
+dependencies: []

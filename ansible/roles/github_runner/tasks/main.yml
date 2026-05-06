@@ -1,0 +1,438 @@
+---
+# Deploy a single ephemeral GitHub Actions runner.
+#
+# Bring-up order:
+#   1. Validate the substrate-declared profile exists; fail loudly if
+#      lxd-substrate.yml hasn't been applied.
+#   2. Stage the lifecycle.sh script + systemd unit on the host (under
+#      /var/lib/ci-fleet/runners/<name>/) so they're idempotent inputs
+#      to the LXC.
+#   3. Ensure the runner LXC exists with substrate profiles attached
+#      and a read-only bind-mount of lifecycle.sh at the well-known
+#      in-container path.
+#   4. Inside the LXC: install minimal deps (curl, jq, tar, libicu),
+#      create the runner user, download + SHA256-verify + extract the
+#      pinned actions-runner tarball.
+#   5. Install the systemd unit, enable it, start it.
+#   6. Wait until run.sh prints "Listening for Jobs" — the same line
+#      it prints once the runner is registered with GitHub and ready.
+#
+# Re-runs are no-ops once everything is in place: the bind-mounted
+# lifecycle.sh is updated by re-rendering on the host, the runner
+# binary is gated on the install marker, and systemd is left alone if
+# already active.
+
+- name: Validate substrate profile is present
+  # Substrate (lxd-substrate.yml) must have applied at least once for
+  # the runner_profile to exist. We refuse to run if not, rather than
+  # silently relying on `default`, because a missing class profile means
+  # the runner would boot without resource caps — a much worse failure
+  # mode than a clear "apply substrate first" message.
+  ansible.builtin.command: "lxc profile show {{ runner_profile }}"
+  changed_when: false
+  check_mode: false
+  register: _profile_show
+  failed_when: _profile_show.rc != 0
+  no_log: false
+
+- name: Ensure host state directory for this runner exists
+  ansible.builtin.file:
+    path: "{{ runner_host_state_dir }}"
+    state: directory
+    owner: root
+    group: root
+    # World-readable so the bind-mounted lifecycle.sh is reachable
+    # inside the LXC's user namespace (operator-uid → nobody mapping).
+    # The script itself contains no secrets — it only embeds the
+    # auth-helper URL and runner labels.
+    mode: "0755"
+  vars:
+    runner_host_state_dir: "/var/lib/ci-fleet/runners/{{ runner_name }}"
+
+- name: Render lifecycle.sh on the host
+  ansible.builtin.template:
+    src: lifecycle.sh.j2
+    dest: "/var/lib/ci-fleet/runners/{{ runner_name }}/lifecycle.sh"
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Ensure runner LXD container exists
+  # Substrate-declared profiles (default + ci-light) own the resource
+  # caps and bridge attachment. The `runner_lifecycle` device is the
+  # only workload-specific bind mount; it points the LXC at the
+  # host-rendered lifecycle.sh under /opt/runner/. The container
+  # explicitly does NOT mount /etc/ci-fleet/gh-app.pem — only the
+  # auth-helper LXC has that privilege (see SECURITY.md).
+  community.general.lxd_container:
+    name: "{{ runner_name }}"
+    state: started
+    source:
+      type: image
+      mode: pull
+      server: "{{ lxd_image_server }}"
+      protocol: "{{ lxd_image_protocol }}"
+      alias: "{{ lxd_image_alias }}"
+    profiles: "{{ runner_profiles }}"
+    devices:
+      runner_lifecycle:
+        type: disk
+        source: "/var/lib/ci-fleet/runners/{{ runner_name }}/lifecycle.sh"
+        path: "{{ runner_lifecycle_script }}"
+        readonly: "true"
+    wait_for_ipv4_addresses: true
+    timeout: 120
+
+- name: Wait for container to be exec-reachable
+  ansible.builtin.command: "lxc exec {{ runner_name }} -- true"
+  changed_when: false
+  retries: 12
+  delay: 2
+  register: _lxc_ready
+  until: _lxc_ready.rc == 0
+
+- name: Install runner deps inside the LXC
+  # libicu is required by the .NET runtime that backs the actions-runner
+  # binary. tar is used for tarball extraction; jq is used by
+  # lifecycle.sh; ca-certificates lets curl validate api.github.com.
+  ansible.builtin.shell: |
+    lxc exec {{ runner_name }} -- bash -c '
+      set -e
+      need_install=0
+      for pkg in curl jq tar ca-certificates libicu74 sudo {{ runner_extra_packages | join(' ') }}; do
+        dpkg-query -W -f="${Status}" "$pkg" 2>/dev/null \
+          | grep -q "install ok installed" \
+          || need_install=1
+      done
+      if [ "$need_install" -eq 1 ]; then
+        apt-get update -y
+        DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          curl jq tar ca-certificates libicu74 sudo {{ runner_extra_packages | join(' ') }}
+        echo CHANGED
+      else
+        echo ALREADY_INSTALLED
+      fi
+    '
+  args:
+    executable: /bin/bash
+  register: _deps
+  changed_when: "'CHANGED' in _deps.stdout"
+
+- name: Create runner system user inside the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ runner_name }} --
+    bash -lc '
+      id -u {{ runner_user }} >/dev/null 2>&1 ||
+      useradd --system --create-home --home-dir /home/{{ runner_user }} \
+              --shell /bin/bash {{ runner_user }}
+    '
+  register: _useradd
+  changed_when: _useradd.rc == 0 and _useradd.stderr == ""
+
+- name: Grant runner user passwordless sudo (matches GitHub-hosted runner config)
+  # GitHub-hosted ubuntu-latest runners give the workflow user
+  # passwordless sudo, and a large fraction of public actions and
+  # workflow snippets assume that (e.g. `sudo apt install
+  # build-essential`). Without it, those workflows fail at the first
+  # sudo call with "a terminal is required to read the password".
+  #
+  # Trust model: the runner LXC executes untrusted CI code, so the
+  # runner user is compromised-by-design within its blast radius.
+  # Defense-in-depth comes from the surrounding layers, not from
+  # withholding sudo:
+  #   - LXC isolates the runner from the host (ADR-0009).
+  #   - Phase 5 nftables (roles/nftables) confines the runners
+  #     bridge so a compromised runner can't reach prod or peers
+  #     (ADR-0014).
+  # See RUNBOOK "Runner sudo and trust boundary" and ADR-0014 for the
+  # full reasoning.
+  #
+  # `visudo -cf` validates syntax before the file takes effect — a
+  # malformed sudoers.d drop-in causes sudo to refuse to read the
+  # whole directory, which would silently lock everyone out of sudo
+  # in the LXC. Failing the task here is much better than that.
+  #
+  # Idempotency: the gate compares desired content against what's
+  # already in /etc/sudoers.d/runner; on re-runs the file already
+  # matches and the task reports no change.
+  ansible.builtin.shell: |
+    lxc exec {{ runner_name }} -- bash -c '
+      set -e
+      desired="{{ runner_user }} ALL=(ALL) NOPASSWD:ALL"
+      file=/etc/sudoers.d/runner
+      if [ -f "$file" ] && [ "$(cat "$file")" = "$desired" ]; then
+        echo OK
+        exit 0
+      fi
+      tmp=$(mktemp)
+      printf "%s\n" "$desired" > "$tmp"
+      chmod 0440 "$tmp"
+      visudo -cf "$tmp" >/dev/null
+      install -o root -g root -m 0440 "$tmp" "$file"
+      rm -f "$tmp"
+      echo CHANGED
+    '
+  args:
+    executable: /bin/bash
+  register: _runner_sudo
+  changed_when: "'CHANGED' in _runner_sudo.stdout"
+
+- name: Install Docker inside the LXC (heavy runners only)
+  # Heavy runners need Docker so workflows can use `services:`,
+  # `docker run`, and `docker build`. The substrate-declared ci-heavy
+  # profile already sets security.nesting=true (the kernel-side
+  # prerequisite); this task installs the Docker engine inside the LXC
+  # so userspace can actually use it. Light runners skip this entirely
+  # — their profile has nesting off, so even if Docker were installed
+  # it could not run.
+  #
+  # Idempotency: the dpkg query gates the apt run; subsequent applies
+  # see docker-ce already installed and report no change. First-deploy
+  # cost on a heavy runner is multi-minute (apt update + ~250MB of
+  # docker-ce + containerd); see RUNBOOK "Heavy runner first-deploy
+  # latency" for what to expect.
+  ansible.builtin.shell: |
+    lxc exec {{ runner_name }} -- bash -c '
+      set -e
+      if dpkg-query -W -f="${Status}" docker-ce 2>/dev/null \
+          | grep -q "install ok installed"; then
+        echo ALREADY_INSTALLED
+        exit 0
+      fi
+      install -d -m 0755 /etc/apt/keyrings
+      curl --fail --silent --show-error --location \
+          https://download.docker.com/linux/ubuntu/gpg \
+          -o /etc/apt/keyrings/docker.asc
+      chmod a+r /etc/apt/keyrings/docker.asc
+      . /etc/os-release
+      arch=$(dpkg --print-architecture)
+      printf "deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] %s %s stable\n" \
+          "$arch" \
+          https://download.docker.com/linux/ubuntu \
+          "$VERSION_CODENAME" \
+          > /etc/apt/sources.list.d/docker.list
+      apt-get update -y
+      DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          docker-ce docker-ce-cli containerd.io docker-buildx-plugin
+      systemctl enable --now docker
+      echo CHANGED
+    '
+  args:
+    executable: /bin/bash
+  register: _docker
+  changed_when: "'CHANGED' in _docker.stdout"
+  when: runner_needs_docker | bool
+
+- name: Add runner user to the docker group (heavy runners only)
+  # config.sh and run.sh execute as the runner user; without group
+  # membership the .NET runner cannot open /var/run/docker.sock and
+  # `docker` invocations from workflow steps fail with permission
+  # denied. usermod is idempotent — the gate keeps `changed` quiet on
+  # re-runs.
+  ansible.builtin.command: >-
+    lxc exec {{ runner_name }} --
+    bash -lc 'id -nG {{ runner_user }} | tr " " "\n" | grep -qx docker
+    || usermod -aG docker {{ runner_user }}'
+  register: _docker_group
+  changed_when: _docker_group.rc == 0 and _docker_group.stdout == ""
+  when: runner_needs_docker | bool
+
+- name: Render docker daemon.json (heavy runners only)
+  # The mirror URL is plain HTTP on the internal bridge, so the daemon
+  # also has to allowlist it as `insecure-registries`. dockerd falls
+  # back to upstream when the mirror can't satisfy a pull, so a cache
+  # outage slows but does not break Docker pulls. See ADR-0018,
+  # "Failure semantics."
+  ansible.builtin.template:
+    src: docker-daemon.json.j2
+    dest: "/var/lib/ci-fleet/runners/{{ runner_name }}/docker-daemon.json"
+    owner: root
+    group: root
+    mode: "0644"
+  when: runner_needs_docker | bool
+
+- name: Push docker daemon.json into the LXC (heavy runners only)
+  # md5sum compare keeps this idempotent; only an actual content
+  # change pushes the file and triggers the daemon restart below.
+  ansible.builtin.shell: |
+    set -e
+    src=/var/lib/ci-fleet/runners/{{ runner_name }}/docker-daemon.json
+    dst=/etc/docker/daemon.json
+    have=$(lxc exec {{ runner_name }} -- bash -c "md5sum $dst 2>/dev/null | awk '{print \$1}'" || true)
+    want=$(md5sum "$src" | awk '{print $1}')
+    if [ "$have" != "$want" ]; then
+      lxc exec {{ runner_name }} -- install -d -m 0755 /etc/docker
+      lxc file push --uid 0 --gid 0 --mode 0644 "$src" {{ runner_name }}"$dst"
+      echo CHANGED
+    else
+      echo OK
+    fi
+  args:
+    executable: /bin/bash
+  register: _daemon_push
+  changed_when: "'CHANGED' in _daemon_push.stdout"
+  when: runner_needs_docker | bool
+
+- name: Restart docker if daemon.json changed (heavy runners only)
+  ansible.builtin.command: >-
+    lxc exec {{ runner_name }} -- systemctl restart docker
+  changed_when: true
+  when:
+    - runner_needs_docker | bool
+    - _daemon_push is changed
+
+- name: Ensure runner install dir exists
+  ansible.builtin.command: >-
+    lxc exec {{ runner_name }} --
+    install -d -o {{ runner_user }} -g {{ runner_user }} -m 0755
+    {{ runner_install_dir }}
+  changed_when: false
+
+- name: Check if runner binary at pinned version is already installed
+  # Idempotency gate: the runner's own ./bin/Runner.Listener --version
+  # reports the agent version. If it matches runner_actions_version
+  # we skip download+extract entirely, which keeps re-applies fast and
+  # avoids consuming GitHub's release-asset bandwidth.
+  ansible.builtin.command: >-
+    lxc exec {{ runner_name }} --
+    bash -lc 'test -x {{ runner_install_dir }}/bin/Runner.Listener &&
+    {{ runner_install_dir }}/bin/Runner.Listener --version'
+  register: _installed_version
+  changed_when: false
+  failed_when: false
+
+- name: Download actions-runner tarball into the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ runner_name }} --
+    bash -lc 'curl --fail --silent --show-error --location
+    --output /tmp/{{ runner_actions_tarball }}
+    {{ runner_actions_url }}'
+  when: _installed_version.stdout | trim != runner_actions_version
+  changed_when: true
+
+- name: Verify SHA256 of the downloaded tarball
+  # The role refuses to extract a tarball whose hash doesn't match the
+  # pinned value. This is the only line standing between "the role
+  # downloads from github.com/actions/runner/releases" and "a
+  # malicious replacement of that asset runs as the runner user". See
+  # SECURITY.md threat T8 (supply chain).
+  ansible.builtin.command: >-
+    lxc exec {{ runner_name }} --
+    bash -lc 'echo "{{ runner_actions_sha256 }}  /tmp/{{ runner_actions_tarball }}"
+    | sha256sum --check --status'
+  when: _installed_version.stdout | trim != runner_actions_version
+  changed_when: false
+
+- name: Extract actions-runner tarball
+  ansible.builtin.command: >-
+    lxc exec {{ runner_name }} --
+    bash -lc 'tar -xzf /tmp/{{ runner_actions_tarball }}
+    -C {{ runner_install_dir }} &&
+    chown -R {{ runner_user }}:{{ runner_user }} {{ runner_install_dir }} &&
+    rm -f /tmp/{{ runner_actions_tarball }}'
+  when: _installed_version.stdout | trim != runner_actions_version
+  changed_when: true
+
+- name: Render runner .env file with cache discovery vars
+  # The runner agent reads <install_dir>/.env on each job spawn and
+  # exports each line into the job environment. systemd Environment=
+  # vars set on this unit reach the agent process but NOT the per-job
+  # subprocess where `npm install` / `pip install` actually run, so
+  # cache discovery has to flow through .env rather than the unit
+  # file. See ADR-0018 for the full reasoning + diagnostic chain.
+  ansible.builtin.template:
+    src: runner.env.j2
+    dest: "/var/lib/ci-fleet/runners/{{ runner_name }}/runner.env"
+    owner: root
+    group: root
+    mode: "0644"
+  register: runner_env_rendered
+  changed_when: runner_env_rendered.changed
+
+- name: Push runner .env file into the LXC
+  ansible.builtin.command:
+    cmd: >-
+      lxc file push
+      /var/lib/ci-fleet/runners/{{ runner_name }}/runner.env
+      {{ runner_name }}{{ runner_install_dir }}/.env
+  when: runner_env_rendered.changed
+  changed_when: true
+
+- name: Ensure runner user owns the .env file inside the LXC
+  ansible.builtin.command:
+    cmd: >-
+      lxc exec {{ runner_name }} --
+      chown {{ runner_user }}:{{ runner_user }} {{ runner_install_dir }}/.env
+  changed_when: false
+
+- name: Render systemd unit on the host
+  ansible.builtin.template:
+    src: github-runner.service.j2
+    dest: "/var/lib/ci-fleet/runners/{{ runner_name }}/{{ runner_systemd_unit }}"
+    owner: root
+    group: root
+    mode: "0644"
+  register: _unit_rendered
+
+- name: Push systemd unit into the LXC
+  # community.general.lxd has no idiomatic "copy file in" task, so we
+  # shell out. md5sum comparison keeps this idempotent on re-runs.
+  ansible.builtin.shell: |
+    set -e
+    src=/var/lib/ci-fleet/runners/{{ runner_name }}/{{ runner_systemd_unit }}
+    dst=/etc/systemd/system/{{ runner_systemd_unit }}
+    have=$(lxc exec {{ runner_name }} -- bash -c "md5sum $dst 2>/dev/null | awk '{print \$1}'" || true)
+    want=$(md5sum "$src" | awk '{print $1}')
+    if [ "$have" != "$want" ]; then
+      lxc file push --uid 0 --gid 0 --mode 0644 "$src" {{ runner_name }}"$dst"
+      echo CHANGED
+    else
+      echo OK
+    fi
+  args:
+    executable: /bin/bash
+  register: _unit_push
+  changed_when: "'CHANGED' in _unit_push.stdout"
+
+- name: Reload systemd inside the LXC
+  # Run inline (not via a handler) because this role is invoked in a
+  # loop over runners. A handler notified per-iteration only fires on
+  # flush, by which point the loop variable has resolved to the last
+  # runner — so the reload would target the wrong (and possibly
+  # not-yet-created) container. daemon-reload is cheap and idempotent,
+  # so we run it unconditionally per iteration.
+  ansible.builtin.command:
+    cmd: "lxc exec {{ runner_name }} -- systemctl daemon-reload"
+  changed_when: true
+
+- name: Enable + start the github-runner systemd unit inside the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ runner_name }} --
+    systemctl enable --now {{ runner_systemd_unit }}
+  register: _unit_enable
+  changed_when: _unit_enable.rc == 0 and 'Created symlink' in _unit_enable.stderr
+
+- name: Wait for runner to register with GitHub (Listening for Jobs)
+  # The actions-runner emits "Listening for Jobs" once it's connected
+  # to the Actions service and ready to accept work. Polling journalctl
+  # is more reliable than asking GitHub (which we can't query without
+  # PAT or App auth from here) and is exactly the success criterion
+  # the docs name.
+  ansible.builtin.command: >-
+    lxc exec {{ runner_name }} --
+    bash -lc 'journalctl -u {{ runner_systemd_unit }} --no-pager
+    | grep -q "Listening for Jobs"'
+  register: _runner_ready
+  retries: "{{ runner_register_retries }}"
+  delay: "{{ runner_register_delay }}"
+  until: _runner_ready.rc == 0
+  changed_when: false
+
+- name: Install node_exporter inside the runner LXC (Phase 7)
+  # Pinned-binary install via the node_exporter role. Each runner
+  # LXC's node_exporter binds 0.0.0.0:9100 and is scraped by the
+  # host Prometheus. See docs/observability/PROMETHEUS_TARGETS.md.
+  ansible.builtin.include_role:
+    name: node_exporter
+  vars:
+    node_exporter_target_container: "{{ runner_name }}"

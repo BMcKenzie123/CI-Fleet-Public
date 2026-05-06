@@ -1,0 +1,21 @@
+---
+# Fleet sizing. Operators change these to scale up / down; runners.yml
+# converges the host to match.
+
+ci_runners:
+  light: 4
+  heavy: 2
+
+ci_runner_classes:
+  light:
+    cpu: 2
+    memory: "4GB"
+    disk: "20GB"
+    nesting: false
+    labels: [self-hosted, linux, app1, light]
+  heavy:
+    cpu: 4
+    memory: "8GB"
+    disk: "40GB"
+    nesting: true
+    labels: [self-hosted, linux, app1, heavy, docker]

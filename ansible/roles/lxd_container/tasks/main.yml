@@ -1,0 +1,14 @@
+---
+# Generic LXD container provisioner. Caller passes:
+#   container_name: ci-light-1
+#   container_class: light    # must be a key of ci_runner_classes
+#
+# The role applies the matching profile (resource limits, nesting),
+# attaches the container to lxdbr-ci, and ensures the container is
+# started.
+#
+# Stub for Phase 0.
+
+- name: Stub for lxd_container (implement in Phase 3)
+  ansible.builtin.debug:
+    msg: "lxd_container placeholder for {{ container_name | default('?') }}"

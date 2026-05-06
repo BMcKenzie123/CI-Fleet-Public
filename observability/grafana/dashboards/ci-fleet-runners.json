@@ -1,0 +1,64 @@
+{
+  "title": "ci-fleet — per-runner",
+  "uid": "ci-fleet-runners",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": true,
+  "tags": ["ci-fleet"],
+  "time": { "from": "now-6h", "to": "now" },
+  "timezone": "browser",
+  "refresh": "30s",
+  "templating": {
+    "list": [
+      {
+        "name": "runner",
+        "type": "query",
+        "datasource": "Prometheus",
+        "query": "label_values(node_uname_info{job=\"ci-fleet-node\",ci_fleet_group=\"runners\"}, instance)",
+        "includeAll": true,
+        "multi": true
+      }
+    ]
+  },
+  "panels": [
+    {
+      "type": "timeseries",
+      "title": "CPU utilisation per runner",
+      "id": 1,
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "100 - (avg by (instance) (rate(node_cpu_seconds_total{mode=\"idle\", instance=~\"$runner\"}[2m])) * 100)",
+          "refId": "A",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Memory used per runner (bytes)",
+      "id": 2,
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "node_memory_MemTotal_bytes{instance=~\"$runner\"} - node_memory_MemAvailable_bytes{instance=~\"$runner\"}",
+          "refId": "A",
+          "legendFormat": "{{instance}}"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Network egress per runner (bytes/s)",
+      "id": 3,
+      "gridPos": { "x": 0, "y": 16, "w": 12, "h": 8 },
+      "targets": [
+        {
+          "expr": "rate(node_network_transmit_bytes_total{device!~\"lo\", instance=~\"$runner\"}[2m])",
+          "refId": "A",
+          "legendFormat": "{{instance}} {{device}}"
+        }
+      ]
+    }
+  ]
+}

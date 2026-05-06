@@ -1,0 +1,148 @@
+---
+# Asserts the Phase 5 isolation matrix from inside a runner. Triggered
+# manually (`gh workflow run network-isolation-verify.yml`) after a
+# substrate apply or runner-fleet migration. Fails the workflow if any
+# expected drop succeeds or any expected allow fails — the negative
+# tests are the value here, since a "no connection" passing case is
+# only meaningful if a "connection succeeded" case would have failed
+# the run.
+#
+# Phase 8a (ADR-0021) extends the matrix with the cross-tenant deny:
+# a CI runner must NOT be able to reach the bots tenant. The workflow
+# runs from a CI runner so it can only assert the runner-side of the
+# cross-tenant rules; the bot-side equivalent (bot LXC → ci tenant
+# fails) is operator-verified via `lxc exec bot-NN -- curl ...` since
+# bot LXCs are not GitHub Actions runners. See
+# docs/operations/lxd-substrate.md "Cross-tenant verification" for
+# the full operator checklist.
+#
+# Connection probes use bash's /dev/tcp pseudo-device with a 3-second
+# timeout: cleaner exit codes than nc and no extra package dependency.
+name: Network isolation verification
+
+on:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    name: Verify runner network isolation
+    # Previous: runs-on: [self-hosted, linux, app1, light]
+    runs-on: [self-hosted, linux, light]
+    steps:
+      - name: Show runner identity (sanity)
+        run: |
+          set -euo pipefail
+          echo "host:    $(hostname)"
+          echo "ip:      $(hostname -I | tr -d '\n')"
+          echo "uname:   $(uname -a)"
+
+      - name: ALLOW — internet egress via NAT
+        run: |
+          set -euo pipefail
+          curl -sSf -o /dev/null --max-time 5 https://api.github.com/zen
+          echo "ok: api.github.com reachable"
+
+      - name: ALLOW — auth-helper /healthz on services bridge
+        run: |
+          set -euo pipefail
+          curl -sSf -o /dev/null --max-time 5 http://10.50.0.5:8080/healthz
+          echo "ok: 10.50.0.5:8080 (auth-helper) reachable"
+
+      - name: DENY — prod Postgres (10.0.0.2:5432)
+        run: |
+          set -euo pipefail
+          if timeout 3 bash -c "echo > /dev/tcp/10.0.0.2/5432" 2>/dev/null; then
+            echo "FAIL: 10.0.0.2:5432 was reachable but must be denied" >&2
+            exit 1
+          fi
+          echo "ok: 10.0.0.2:5432 dropped (as expected)"
+
+      - name: DENY — prod host SSH (10.0.0.2:22)
+        run: |
+          set -euo pipefail
+          if timeout 3 bash -c "echo > /dev/tcp/10.0.0.2/22" 2>/dev/null; then
+            echo "FAIL: 10.0.0.2:22 was reachable but must be denied" >&2
+            exit 1
+          fi
+          echo "ok: 10.0.0.2:22 dropped (as expected)"
+
+      - name: DENY — bots tenant gateway (10.50.2.1, cross-tenant)
+        # Phase 8a (ADR-0021): the cross-tenant default-deny matrix
+        # must drop traffic from a CI runner to any bridge in the
+        # bots tenant. The bots-bridge gateway is the most stable
+        # target for a negative probe — bot LXCs hold static IPs
+        # from the inventory's tiered allocation band (.10-.15),
+        # but the bridge's gateway address is fixed regardless.
+        # A reachable result here means the matrix is missing a
+        # rule (or substrate hasn't re-applied since the bots tenant
+        # was added).
+        run: |
+          set -euo pipefail
+          if timeout 3 bash -c "echo > /dev/tcp/10.50.2.1/53" 2>/dev/null; then
+            echo "FAIL: 10.50.2.1 (bots tenant gateway) was reachable from a CI runner; cross-tenant deny missing" >&2
+            exit 1
+          fi
+          echo "ok: 10.50.2.1 dropped (cross-tenant deny holds)"
+
+      - name: DENY — bots tenant subnet (10.50.2.0/24, cross-tenant probe)
+        # Probe each bot LXC on the port the bots tenant exposes
+        # (node_exporter :9100) and assert ALL of them are dropped.
+        # Bot LXCs hold static IPs from the .10-.49 band declared
+        # in inventory (tenants.bots.bots[*].ipv4_address); see
+        # ADR-0021 "Tenant IP allocation strategy". The cross-
+        # tenant rule is iifname-scoped to any bridge in tenant A
+        # oifname any bridge in tenant B, so each 10.50.2.X address
+        # is the same drop rule firing — covering all six gives a
+        # belt-and-suspenders read against any per-IP regression.
+        run: |
+          set -euo pipefail
+          for addr in 10.50.2.10 10.50.2.11 10.50.2.12 10.50.2.13 10.50.2.14 10.50.2.15; do
+            if timeout 3 bash -c "echo > /dev/tcp/${addr}/9100" 2>/dev/null; then
+              echo "FAIL: ${addr}:9100 was reachable from a CI runner; cross-tenant deny missing" >&2
+              exit 1
+            fi
+            echo "ok: ${addr}:9100 dropped (cross-tenant deny)"
+          done
+
+      - name: SKIP — peer-runner isolation (deferred to Phase 5.x)
+        # Peer-runner traffic is bridged at L2 between containers on
+        # `lxdbr-runners` and never traverses the `inet` forward hook
+        # the ci_fleet table installs into. The original rule
+        # (`iifname == oifname == lxdbr-runners drop`) was removed in
+        # the Phase 5 finalization patch because it never matched a
+        # packet. ADR-0014 ("Known limitations") tracks the proper
+        # fix (bridge-family rule or br_netfilter). Until that
+        # lands, assert nothing here — a passing TCP-connect probe
+        # would only be measuring "no service is listening on the
+        # peer," not "the firewall is enforcing isolation," which is
+        # exactly the kind of false-confidence signal we removed the
+        # rule to avoid. The same limitation generalises to peer-bot
+        # isolation on `lxdbr-bots` (Phase 8a, ADR-0021).
+        #
+        # ::notice:: surfaces in the workflow summary so the gap is
+        # visible on every run instead of looking like silent green.
+        run: |
+          set -euo pipefail
+          echo "::notice title=Peer-workload isolation deferred::Not enforced \
+          today on lxdbr-runners or lxdbr-bots. See \
+          docs/decisions/0014-bridge-split-for-runner-isolation.md, \
+          'Known limitations', and ADR-0021."
+
+      - name: NOTE — bot-side cross-tenant deny is operator-run
+        # The reverse direction (bot LXC → ci tenant) cannot be
+        # asserted from a CI runner — bot LXCs are not GitHub
+        # Actions runners and don't run this workflow. The
+        # equivalent assertion is run by the operator after
+        # substrate apply:
+        #
+        #   lxc exec bot-01 -- bash -c \
+        #     '! timeout 3 bash -c "echo > /dev/tcp/10.50.0.5/8080"'
+        #
+        # See docs/operations/lxd-substrate.md "Cross-tenant
+        # verification" for the full operator checklist.
+        run: |
+          set -euo pipefail
+          echo "::notice title=Bot-side cross-tenant verification::Run \
+          'lxc exec bot-NN -- bash -c \"! timeout 3 bash -c \\\"echo > \
+          /dev/tcp/10.50.0.5/8080\\\"\"' on app-1 to assert bot→ci is \
+          dropped. Workflow can only verify ci→bot direction."

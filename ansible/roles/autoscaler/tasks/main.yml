@@ -1,0 +1,284 @@
+---
+# autoscaler — install the host-level light-runner autoscaler.
+#
+# Bring-up order:
+#   1. If autoscaler_enabled is false, this role is a no-op (it does
+#      NOT remove an existing install — bringing the autoscaler down
+#      is `systemctl stop`, not `enabled: false`). The role's
+#      uninstall path is deliberately out of scope for Phase 8b.
+#   2. Create the dedicated user/group.
+#   3. Sync the ci-fleet repo to {{ autoscaler_install_dir }} so the
+#      service runs against an immutable copy.
+#   4. Install the Python venv from autoscaler/pyproject.toml.
+#   5. Drop the sudoers file (validated with visudo -cf).
+#   6. Render the env file + systemd unit; reload + enable + start.
+#   7. Wait for /healthz to be reachable (note: /healthz returns 503
+#      until the first signal poll succeeds, which is normal).
+#
+# This role runs ON THE HOST, not inside an LXC; ADR-0025 has the
+# placement rationale.
+
+- name: Skip autoscaler install when disabled
+  ansible.builtin.debug:
+    msg: "tenants.ci.autoscaler.enabled is false — skipping autoscaler role"
+  when: not (autoscaler_enabled | bool)
+
+- name: Install autoscaler
+  when: autoscaler_enabled | bool
+  block:
+
+    - name: Assert GitHub PAT is provided via env
+      # Fails loudly when CI_FLEET_GH_TOKEN is empty/unset, so a missing
+      # secret aborts the apply at the entrypoint rather than letting
+      # the deployed autoscaler land with an empty GH_TOKEN and start
+      # 401-ing on every scale-down. tags: always so even narrow
+      # --tags selectors still trip the guard.
+      ansible.builtin.assert:
+        that:
+          - autoscaler_github_pat | default('') | length > 0
+        fail_msg: >-
+          CI_FLEET_GH_TOKEN env var is empty or unset. The autoscaler
+          PAT is sourced from the GitHub repo secret of the same name.
+          In CD: ensure the deploy job has
+            env:
+              CI_FLEET_GH_TOKEN: {% raw %}${{ secrets.CI_FLEET_GH_TOKEN }}{% endraw %}
+          Manual run: `export CI_FLEET_GH_TOKEN=ghp_...` before
+          `ansible-playbook`.
+        quiet: true
+      no_log: true
+      tags: [autoscaler, always]
+
+    - name: Ensure autoscaler group exists
+      ansible.builtin.group:
+        name: "{{ autoscaler_group }}"
+        system: true
+        state: present
+
+    - name: Ensure autoscaler user exists
+      ansible.builtin.user:
+        name: "{{ autoscaler_user }}"
+        group: "{{ autoscaler_group }}"
+        system: true
+        shell: /usr/sbin/nologin
+        home: "{{ autoscaler_install_dir }}"
+        create_home: false
+        state: present
+
+    - name: Ensure install directory exists
+      ansible.builtin.file:
+        path: "{{ autoscaler_install_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Sync ci-fleet repo to host install path
+      # rsync rather than copy: the repo includes binary fixtures and
+      # large test directories; rsync's checksum-based skip keeps
+      # re-applies to seconds. The autoscaler runs against this
+      # immutable copy; the operator's working tree elsewhere can
+      # change without affecting the running service.
+      #
+      # We invoke rsync directly rather than via
+      # `ansible.posix.synchronize` because the play runs against
+      # the same host the operator is on (ADR-0025;
+      # `connection: local` in playbooks/autoscaler.yml). synchronize
+      # always opens an SSH transport unless the target hostname
+      # literally resolves to the controller — even with
+      # `connection: local`, the inventory name `app-1` doesn't match
+      # `localhost`, so rsync gets executed with
+      # `--rsh=/usr/bin/ssh root@app-1 …` and fails with
+      # "Permission denied (publickey)" because the operator only
+      # has key-based access as a non-root user (sudo elevates).
+      # `command:` running with the play-level `become: true` and
+      # `connection: local` puts rsync on the local filesystem with
+      # no SSH transport at all.
+      # `playbook_dir` resolves to <repo>/ansible/playbooks/, so
+      # `../..` is the repo root — not `..`, which lands at
+      # <repo>/ansible/ and would copy only the ansible subtree
+      # (missing the autoscaler/ Python package and scripts/).
+      ansible.builtin.command:
+        cmd: >-
+          rsync --archive
+          --exclude=.git
+          --exclude=.venv
+          --exclude=__pycache__
+          --exclude=.pytest_cache
+          --exclude=*.egg-info
+          --exclude=node_modules
+          --itemize-changes
+          {{ playbook_dir }}/../../
+          {{ autoscaler_install_dir }}/
+      register: _autoscaler_repo_sync
+      # rsync prints one line per changed entry under
+      # `--itemize-changes`; an empty stdout means nothing on disk
+      # moved, so the task is unchanged on a re-apply.
+      changed_when: _autoscaler_repo_sync.stdout_lines | length > 0
+
+    - name: Ensure /var/lib/ci-fleet is traversable by service users
+      # The parent /var/lib/ci-fleet is created implicitly by an
+      # earlier role at 0750 root:root, which prevents the
+      # autoscaler service user from descending into its own
+      # 0750-owned subdirectory. Relax the parent to 0755 so other
+      # ci-fleet service users can traverse — we deliberately don't
+      # touch owner/group here (no `owner:`/`group:` keys means the
+      # file module preserves them), so this stays a no-op for any
+      # site that has already widened the perms.
+      ansible.builtin.file:
+        path: "{{ autoscaler_state_dir | dirname }}"
+        state: directory
+        mode: "0755"
+
+    - name: Ensure state directory exists (writable by autoscaler user)
+      ansible.builtin.file:
+        path: "{{ autoscaler_state_dir }}"
+        state: directory
+        owner: "{{ autoscaler_user }}"
+        group: "{{ autoscaler_group }}"
+        mode: "0750"
+
+    - name: Ensure ANSIBLE_LOCAL_TEMP directory exists (writable by autoscaler user)
+      # Ansible's default $HOME/.ansible/tmp is unreachable for the
+      # service user: HOME is /opt/ci-fleet (root-owned) and the
+      # subprocess runs after `sudo -u root`, where HOME resolves to
+      # /root — which sits under ProtectSystem=strict, so any write
+      # attempt fails with EROFS. Pre-create a writable directory in
+      # /var/tmp and pass the path through ANSIBLE_LOCAL_TEMP (the env
+      # var is preserved across the sudo hop by the env_keep
+      # declaration in the role's sudoers.j2). 0700 keeps other system
+      # users from reading the per-run scratch files (which contain
+      # decrypted vault contents in transit).
+      ansible.builtin.file:
+        path: "{{ autoscaler_ansible_local_temp }}"
+        state: directory
+        owner: "{{ autoscaler_user }}"
+        group: "{{ autoscaler_group }}"
+        mode: "0700"
+
+    - name: Ensure required apt packages are present
+      # python3-venv: build the venv. rsync: idempotent install sync.
+      # The host already has lxd / ansible / gh from prior phases —
+      # we don't reinstall them here.
+      ansible.builtin.apt:
+        name:
+          - python3-venv
+          - rsync
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create Python venv for the autoscaler
+      ansible.builtin.command:
+        cmd: "{{ autoscaler_python_bin }} -m venv {{ autoscaler_venv_dir }}"
+        creates: "{{ autoscaler_venv_dir }}/bin/python"
+
+    - name: Install autoscaler Python package into the venv
+      ansible.builtin.pip:
+        name: "{{ autoscaler_install_dir }}/autoscaler"
+        editable: false
+        virtualenv: "{{ autoscaler_venv_dir }}"
+        # Re-install on every apply: the pip resolver short-circuits
+        # when the version metadata hasn't moved, so the cost is
+        # bounded. We deliberately do NOT pin a state file here;
+        # autoscaler/pyproject.toml's version is the source of truth.
+        state: present
+
+    - name: Ensure /etc/ci-fleet exists
+      # Parent directory for the service-side vault password file.
+      # 0755 so the service user can traverse to read the 0640
+      # vault-pass file beneath; the secret is the file itself, not
+      # the directory.
+      ansible.builtin.file:
+        path: "{{ autoscaler_vault_password_dest | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install vault password file for the autoscaler service
+      # The service runs as ci-fleet-autoscaler and shells out to
+      # ansible-playbook, which has to decrypt
+      # group_vars/all/vault.yml. The operator's passphrase lives at
+      # `autoscaler_vault_password_src` (defaults to
+      # ~/.config/ci-fleet/vault-pass per docs/operations/vault-setup.md).
+      # We copy it onto the host as root:ci-fleet-autoscaler 0640 so
+      # only the service user (and root) can read it; bqmck and other
+      # operator accounts cannot. ADR-0025 covers why the autoscaler
+      # is authorised to hold the same secrets as the operator.
+      ansible.builtin.copy:
+        src: "{{ autoscaler_vault_password_src }}"
+        dest: "{{ autoscaler_vault_password_dest }}"
+        owner: root
+        group: "{{ autoscaler_group }}"
+        mode: "0640"
+      no_log: true
+      notify: restart ci-fleet-autoscaler
+
+    - name: Render sudoers drop-in for the autoscaler user
+      # visudo -cf gates writing the file; the role would rather fail
+      # loudly than land a broken sudoers.d that locks every user out
+      # of sudo. install -m 0440 is what visudo expects.
+      ansible.builtin.template:
+        src: sudoers.j2
+        dest: /etc/sudoers.d/ci-fleet-autoscaler
+        owner: root
+        group: root
+        mode: "0440"
+        validate: "visudo -cf %s"
+
+    - name: Render autoscaler env file
+      ansible.builtin.template:
+        src: autoscaler.env.j2
+        dest: "{{ autoscaler_install_dir }}/autoscaler/autoscaler.env"
+        owner: root
+        group: "{{ autoscaler_group }}"
+        mode: "0640"
+      # File now contains GH_TOKEN; no_log keeps the rendered template
+      # body out of -v stdout.
+      no_log: true
+      notify: restart ci-fleet-autoscaler
+
+    - name: Render systemd unit
+      ansible.builtin.template:
+        src: ci-fleet-autoscaler.service.j2
+        dest: "/etc/systemd/system/{{ autoscaler_service_name }}.service"
+        owner: root
+        group: root
+        mode: "0644"
+      notify:
+        - reload systemd
+        - restart ci-fleet-autoscaler
+
+    - name: Flush handlers so unit is loaded before enable
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable + start ci-fleet-autoscaler
+      ansible.builtin.systemd:
+        name: "{{ autoscaler_service_name }}.service"
+        enabled: true
+        state: started
+        daemon_reload: true
+      when: not ansible_check_mode
+
+    - name: Wait for /metrics to respond
+      # /healthz returns 503 until the first signal poll succeeds —
+      # which is normal at cold boot. We probe /metrics here because
+      # it's always 200 once the FastAPI app has started.
+      #
+      # Match the response body against the `ci_fleet_autoscaler_`
+      # prefix rather than a status-only check: another service
+      # listening on the same port (e.g. proxy_broker on 9300, which
+      # is what bumped the autoscaler off to 9303) will also return
+      # 200 from its own /metrics, so a status check alone can mask
+      # a port collision as a healthy startup.
+      ansible.builtin.uri:
+        url: "http://{{ autoscaler_listen_addr }}:{{ autoscaler_listen_port }}/metrics"
+        status_code: 200
+        return_content: true
+      register: _autoscaler_metrics
+      retries: 12
+      delay: 5
+      until:
+        - _autoscaler_metrics.status == 200
+        - "'ci_fleet_autoscaler_' in _autoscaler_metrics.content"
+      when: not ansible_check_mode

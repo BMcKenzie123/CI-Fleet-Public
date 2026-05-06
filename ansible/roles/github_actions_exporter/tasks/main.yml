@@ -1,0 +1,226 @@
+---
+# Deploy github-runner-exporter into its own LXD container on lxdbr-ci.
+#
+# Bring-up order mirrors github_app_auth:
+#   1. Validate prerequisites (host App key, required vars).
+#   2. Ensure the LXD container exists; substrate-declared profiles
+#      (default + github-runner-exporter) own the bridge attachment,
+#      raw.idmap, static IP, and App key bind-mount. Substrate must
+#      have applied first (ADR-0019).
+#   3. Bind-mount the exporter source tree (workload-specific) into
+#      the container.
+#   4. Install Docker inside the container.
+#   5. Build the exporter image from the bind-mounted source.
+#   6. Run the image with env vars from vault + vars.
+#   7. Drop a host-level systemd unit that restarts the LXC on failure.
+#   8. Poll /healthz until 200; verify /metrics serves ci_fleet_runner_*.
+
+- name: Validate App private key is present on host
+  ansible.builtin.stat:
+    path: "{{ runner_exporter_host_key_path }}"
+  register: runner_exporter_key_stat
+
+- name: Fail if App private key missing
+  ansible.builtin.fail:
+    msg: >-
+      GitHub App private key not found at {{ runner_exporter_host_key_path }}.
+      Place it there with mode 0600 owned by root before running this role.
+  when: not runner_exporter_key_stat.stat.exists
+
+- name: Fail if required GitHub App config missing
+  ansible.builtin.fail:
+    msg: >-
+      runner_exporter_app_id, runner_exporter_installation_id, and
+      runner_exporter_org_name must all be defined (typically via
+      vault.yml + vars.yml).
+  when: >-
+    runner_exporter_app_id | default('') == '' or
+    runner_exporter_installation_id | default('') == '' or
+    runner_exporter_org_name | default('') == ''
+
+- name: Validate substrate profile is present
+  # Same fail-fast rationale as the runner / turbo-cache roles: if
+  # lxd-substrate.yml hasn't been applied since Phase 7, the
+  # github-runner-exporter profile doesn't exist and the LXC would
+  # boot without its static IP and App key bind-mount.
+  ansible.builtin.command: lxc profile show github-runner-exporter
+  changed_when: false
+  check_mode: false
+  register: _profile_show
+  failed_when: _profile_show.rc != 0
+
+- name: Ensure host state directory exists
+  ansible.builtin.file:
+    path: "{{ runner_exporter_host_state_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0750"
+
+- name: Ensure github-runner-exporter LXD container exists
+  community.general.lxd_container:
+    name: "{{ runner_exporter_container }}"
+    state: started
+    source:
+      type: image
+      mode: pull
+      server: "{{ lxd_image_server }}"
+      protocol: "{{ lxd_image_protocol }}"
+      alias: "{{ lxd_image_alias }}"
+    profiles: "{{ runner_exporter_profiles }}"
+    devices:
+      exportersrc:
+        type: disk
+        source: "{{ runner_exporter_source_dir }}"
+        path: /opt/exporter-src
+        readonly: "true"
+    wait_for_ipv4_addresses: true
+    timeout: 120
+
+- name: Wait for container to be exec-reachable
+  ansible.builtin.command: lxc exec {{ runner_exporter_container }} -- true
+  changed_when: false
+  retries: 12
+  delay: 2
+  register: _lxc_ready
+  until: _lxc_ready.rc == 0
+
+- name: Install Docker inside the container
+  # Same install path as auth-helper. Idempotent: the dpkg query
+  # short-circuits when docker-ce is already present.
+  ansible.builtin.shell: |
+    lxc exec {{ runner_exporter_container }} -- bash -c '
+      set -e
+      if command -v docker >/dev/null 2>&1; then
+        echo ALREADY_INSTALLED
+        exit 0
+      fi
+      apt-get update -y
+      DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        ca-certificates curl gnupg
+      install -m 0755 -d /etc/apt/keyrings
+      curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+        | gpg --batch --no-tty --dearmor \
+        > /etc/apt/keyrings/docker.gpg
+      chmod a+r /etc/apt/keyrings/docker.gpg
+      . /etc/os-release
+      arch=$(dpkg --print-architecture)
+      printf "deb [arch=%s signed-by=/etc/apt/keyrings/docker.gpg] %s %s stable\n" \
+        "$arch" "https://download.docker.com/linux/ubuntu" "$VERSION_CODENAME" \
+        > /etc/apt/sources.list.d/docker.list
+      apt-get update -y
+      DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        docker-ce docker-ce-cli containerd.io
+      systemctl enable --now docker
+    '
+  args:
+    executable: /bin/bash
+  register: _docker_install
+  changed_when: "'ALREADY_INSTALLED' not in _docker_install.stdout"
+
+- name: Ensure exporter source is readable across LXC user namespace
+  # Same rationale as auth-helper: the LXC's user-namespace mapping
+  # turns the operator UID into nobody:nogroup inside, and Docker
+  # BuildKit needs to read the bind-mounted source. The actual secret
+  # (the App key) stays root:root 0600 on the host and is reachable
+  # via the existing raw.idmap "both 0 0" mapping declared in the
+  # substrate profile.
+  ansible.builtin.file:
+    path: "{{ runner_exporter_source_dir }}"
+    mode: u=rwX,g=rX,o=rX
+    recurse: true
+
+- name: Build github-runner-exporter image inside the container
+  ansible.builtin.command: >-
+    lxc exec {{ runner_exporter_container }} --
+    docker build -t {{ runner_exporter_image_tag }} /opt/exporter-src
+  register: _build
+  changed_when: true
+
+- name: Stop existing github-runner-exporter docker container if present
+  ansible.builtin.command: >-
+    lxc exec {{ runner_exporter_container }} --
+    docker rm -f github-runner-exporter
+  register: _rm
+  changed_when: _rm.rc == 0
+  failed_when: false
+
+- name: Run github-runner-exporter docker container
+  ansible.builtin.command: >-
+    lxc exec {{ runner_exporter_container }} --
+    docker run -d --name github-runner-exporter --restart unless-stopped
+    -p {{ runner_exporter_listen_port }}:9200
+    -e APP_ID={{ runner_exporter_app_id }}
+    -e INSTALLATION_ID={{ runner_exporter_installation_id }}
+    -e ORG_NAME={{ runner_exporter_org_name }}
+    -e POLL_INTERVAL_SECONDS={{ runner_exporter_poll_interval_seconds }}
+    -v {{ runner_exporter_container_key_path }}:/app/keys/gh-app.pem:ro
+    {{ runner_exporter_image_tag }}
+  changed_when: true
+
+- name: Install host systemd unit that restarts the LXC on failure
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/ci-fleet-github-runner-exporter.service
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Description=ci-fleet github-runner-exporter LXC supervisor
+      Requires=lxd.service
+      After=lxd.service network-online.target
+      Wants=network-online.target
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/bin/lxc start {{ runner_exporter_container }}
+      ExecStop=/usr/bin/lxc stop {{ runner_exporter_container }}
+      Restart=on-failure
+      RestartSec=10s
+
+      [Install]
+      WantedBy=multi-user.target
+  notify: reload systemd
+
+- name: Enable host systemd unit
+  # Skipped under --check for the same reason as the auth-helper's
+  # equivalent task: the unit file is only simulated in check mode,
+  # so systemctl can't find it on disk and the enable would fail.
+  ansible.builtin.systemd:
+    name: ci-fleet-github-runner-exporter.service
+    enabled: true
+    daemon_reload: true
+  when: not ansible_check_mode
+
+- name: Wait for /healthz to report ready
+  ansible.builtin.uri:
+    url: "{{ runner_exporter_health_url }}"
+    status_code: 200
+    return_content: true
+  register: _health
+  retries: "{{ runner_exporter_health_retries }}"
+  delay: "{{ runner_exporter_health_delay }}"
+  until: _health.status == 200
+
+- name: Verify /metrics serves ci_fleet_runner_* (one real exposition)
+  # Belt-and-suspenders: even with /healthz green, the GitHub API
+  # poll could be silently failing (auth scope wrong, org name
+  # mismatch). Exercise the actual scrape surface once before we
+  # declare success.
+  ansible.builtin.uri:
+    url: "{{ runner_exporter_metrics_url }}"
+    status_code: 200
+    return_content: true
+  register: _metrics
+  retries: "{{ runner_exporter_health_retries }}"
+  delay: "{{ runner_exporter_health_delay }}"
+  until:
+    - _metrics.status == 200
+    - "'ci_fleet_runner_online' in _metrics.content"
+
+- name: Install node_exporter inside the github-runner-exporter LXC (Phase 7)
+  ansible.builtin.include_role:
+    name: node_exporter
+  vars:
+    node_exporter_target_container: "{{ runner_exporter_container }}"

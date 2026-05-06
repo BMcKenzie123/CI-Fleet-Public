@@ -1,0 +1,35 @@
+---
+# nftables — render and apply the inet ci_fleet table.
+#
+# Phase 8a generalises the role from "ci tenant only" to "iterates
+# over tenants from inventory". Per-tenant inputs (workload bridge,
+# isolated CIDRs, services allowlist, in-tenant services bridge) are
+# resolved from the `tenants` dict; cross-tenant default-deny is
+# derived from every pair of bridges across different tenants.
+
+# Name of the nftables table this role manages. Coexists with UFW's
+# tables and any other operator-owned tables; substrate touches only
+# this one. Kept as `ci_fleet` for backwards compatibility — the
+# table is now multi-tenant but the table name is stable so the
+# Phase 5 incident note in RUNBOOK and ADR-0016 still apply.
+nft_table_name: ci_fleet
+
+# Path the rendered ruleset is written to. Loaded by nftables.service
+# at boot/reload via the include directive in /etc/nftables.conf.
+nft_config_path: /etc/nftables.d/ci-fleet.conf
+
+# Per-bridge policy inputs. The role iterates `nft_workload_bridges`
+# (one entry per bridge tagged `role: workload` in any tenant) and
+# emits the in-tenant drop + allowlist + services-bridge-deny block.
+# `nft_bridge_pairs` is the cross-tenant default-deny matrix —
+# every (src_bridge, dst_bridge) pair where src and dst belong to
+# DIFFERENT tenants. Both lists are derived from the inventory
+# `tenants` dict via filter_plugins/tenants.py.
+nft_workload_bridges: "{{ tenants | tenant_workload_bridges }}"
+nft_bridge_pairs: "{{ tenants | tenant_bridge_pairs }}"
+
+# Cross-tenant exception list. Per-tenant `cross_tenant_allowlist`
+# entries declare specific bridges + dest IPs + dports that are
+# permitted across tenant boundaries. Renders as accept rules
+# BEFORE the cross-tenant default-deny matrix below.
+nft_cross_tenant_allows: "{{ tenants | tenant_cross_tenant_allows }}"

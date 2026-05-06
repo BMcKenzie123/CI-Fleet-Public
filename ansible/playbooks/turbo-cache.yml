@@ -1,0 +1,15 @@
+---
+# Standalone turbo-cache deploy. Reuses the same role that site.yml
+# imports, so re-running this is equivalent to
+# `ansible-playbook site.yml --tags turbo-cache`.
+#
+# Prerequisite: lxd-substrate.yml must have applied at least once
+# since Phase 6 so the `turbo-cache` profile and the expanded
+# `inet ci_fleet` allow rules (npm/pypi/docker ports) exist on the
+# host. The role validates the profile and fails fast if missing.
+- name: Turbo-cache nginx proxy
+  hosts: ci_hosts
+  become: true
+  tags: [turbo-cache]
+  roles:
+    - role: turbo_cache

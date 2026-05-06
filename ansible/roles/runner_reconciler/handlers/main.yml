@@ -1,0 +1,10 @@
+---
+- name: reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: restart runner-reconciler timer
+  ansible.builtin.systemd:
+    name: "{{ reconciler_service_name }}.timer"
+    state: restarted
+    enabled: true

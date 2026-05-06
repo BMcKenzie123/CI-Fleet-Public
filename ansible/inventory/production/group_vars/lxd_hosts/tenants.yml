@@ -1,0 +1,569 @@
+---
+# Phase 8a (ADR-0021): multi-tenant substrate declaration.
+#
+# Single source of truth for every workload that lives on top of the
+# LXD substrate. Each top-level key under `tenants` is one tenant
+# (logical owner: ci, bots, …). A tenant owns a set of LXD bridges,
+# profiles, isolation policy, and an instance list. Substrate roles
+# (lxd_bridge, lxd_profile, nftables) consume the derived flat lists
+# at the bottom of this file; the `tenants` dict above is the shape
+# operators edit.
+#
+# Adding a tenant: add a key, declare its bridges + profiles +
+# policy + instance list, append the tenant to the derivation
+# expressions at the bottom (or update them to be loop-driven once
+# we have more than two tenants). No role changes required.
+#
+# CI-tenant values below are the byte-equivalent of the pre-Phase-8a
+# `lxd_state.yml` / `vars.yml` / `runners.yml` content reorganised
+# into the tenant shape; substrate apply against app-1 is a
+# functional no-op (verified via `lxd-substrate.yml --check --diff`).
+#
+# ------------------------------------------------------------------
+# Tenant IP allocation strategy (per /24 subnet)
+# ------------------------------------------------------------------
+# Each tenant bridge owns a /24. The address space inside the /24 is
+# tiered so static-assigned long-lived workloads, static-reserved
+# slots, the DHCP dynamic pool, and an ops-debug band never overlap.
+# Industry-standard layout; documented in ADR-0021 ("Tenant IP
+# allocation strategy"):
+#
+#   .1            Gateway (LXD bridge address)
+#   .2-.9         Reserved (future tenant-internal infra)
+#   .10-.49       Static-assigned per-instance (long-lived workloads)
+#   .50-.99       Static-assigned reserved (future workloads)
+#   .100-.200     DHCP pool (dynamic / ephemeral instances)
+#   .201-.254     Reserved for ops debug
+#
+# Per-bridge realisation:
+#
+#   lxdbr-ci (10.50.0.0/24)        — services tier
+#     .5    auth-helper
+#     .6    github-runner-exporter
+#     .20   turbo-cache
+#     .100-.200  DHCP pool (any future scraper-style workload)
+#
+#   lxdbr-runners (10.50.1.0/24)   — workload tier (CI runners)
+#     .10-.49    static (none yet; reserved for future pinned
+#                runners or lifecycle-controlled instances)
+#     .10-.250   DHCP pool (existing range, retained — CI runners
+#                are dynamic, narrowing the pool would force lease
+#                renewals against running runner LXCs and is out of
+#                scope for Phase 8a; tighten to .100-.250 once a
+#                static runner lands).
+#
+#   lxdbr-bots (10.50.2.0/24)      — workload tier (bot fleet)
+#     .10-.15    static bot-01..bot-06 (Phase 8a — see ADR-0021
+#                "Tenant IP allocation strategy" and the DHCP
+#                known issue: lxdbr-bots dnsmasq does not respond
+#                to DHCP requests, so bot LXCs use static IPs).
+#     .100-.200  DHCP pool (reserved for future ephemeral bot-
+#                tenant workloads if the underlying DHCP issue is
+#                later resolved; presently unused).
+#
+#   lxdbr-deploy (10.50.3.0/24)    — workload tier (deploy runner)
+#     .10        bot-deploy runner LXC (Phase 8x; ADR-0030)
+#     .100-.200  DHCP pool (reserved for future deploy workloads)
+
+tenants:
+
+  # ---------------------------------------------------------------
+  # ci tenant — GitHub Actions runner fleet + supporting services.
+  # Pre-Phase-8a this was the only tenant; the bridge / profile /
+  # policy / fleet-instance values below are byte-identical to the
+  # pre-Phase-8a inventory (modulo tenant grouping).
+  # ---------------------------------------------------------------
+  ci:
+    bridges:
+      - name: lxdbr-ci
+        description: "ci-fleet services bridge — auth-helper, turbo-cache, scrapers"
+        ipv4_address: "10.50.0.1/24"
+        ipv4_nat: true
+        ipv4_dhcp: true
+        ipv4_dhcp_ranges: "10.50.0.100-10.50.0.200"
+        ipv6_address: none
+        dns_mode: managed
+        dns_domain: ci.lxd
+        firewall_zone: services
+        # role: services|workload — substrate-internal tag consumed
+        # by the nftables role to scope per-tenant policy. `services`
+        # is the destination side of the in-tenant runners→services
+        # allowlist; `workload` is the source side (runners, bots).
+        # Tenants without a services bridge (e.g. bots) just declare
+        # `workload` bridges and inherit a no-op services lookup.
+        role: services
+
+      - name: lxdbr-runners
+        description: "ci-fleet runners bridge — runner LXC fleet"
+        ipv4_address: "10.50.1.1/24"
+        ipv4_nat: true
+        ipv4_dhcp: true
+        ipv4_dhcp_ranges: "10.50.1.10-10.50.1.250"
+        ipv6_address: none
+        dns_mode: managed
+        dns_domain: runners.lxd
+        firewall_zone: runners
+        role: workload
+
+    profiles:
+      - name: ci-base
+        description: "Base profile for all ci-fleet LXC workloads"
+        config:
+          security.nesting: "true"
+        devices:
+          eth0:
+            type: nic
+            nictype: bridged
+            parent: lxdbr-ci
+
+      - name: auth-helper
+        description: "Auth-helper LXC: bind-mounts host App key, root-mapped"
+        config:
+          security.nesting: "true"
+          # Map host UID 0 to container UID 0 so the root:root 0600 App key
+          # bind-mounted from the host is readable inside the unprivileged
+          # LXC. Without this LXD shifts UID 0 into a high unprivileged UID.
+          # See SECURITY.md "auth-helper threat model" and ADR-0005.
+          raw.idmap: "both 0 0"
+        devices:
+          eth0:
+            type: nic
+            nictype: bridged
+            parent: lxdbr-ci
+            ipv4.address: 10.50.0.5
+          ghkey:
+            type: disk
+            source: /etc/ci-fleet/gh-app.pem
+            path: /app/keys/gh-app.pem
+            readonly: "true"
+
+      - name: ci-light
+        description: "Lightweight CI runner: 2 vCPU / 4GB RAM"
+        config:
+          limits.cpu: "2"
+          limits.memory: "4GB"
+          security.nesting: "false"
+        devices:
+          eth0:
+            type: nic
+            nictype: bridged
+            parent: lxdbr-runners
+
+      - name: ci-heavy
+        description: "Heavy CI runner: 4 vCPU / 8GB RAM, Docker-capable"
+        config:
+          limits.cpu: "4"
+          limits.memory: "8GB"
+          security.nesting: "true"
+        devices:
+          eth0:
+            type: nic
+            nictype: bridged
+            parent: lxdbr-runners
+
+      - name: github-runner-exporter
+        description: "GitHub runner status exporter LXC: polls Actions API, exposes ci_fleet_runner_* metrics"
+        config:
+          security.nesting: "true"
+          # Same raw.idmap rationale as the auth-helper profile: the LXC
+          # bind-mounts the host's GitHub App private key at
+          # /etc/ci-fleet/gh-app.pem (root:root 0600) so the exporter can
+          # mint installation tokens. Without UID 0 mapping, the
+          # bind-mounted key is unreadable inside the unprivileged LXC.
+          # See ADR-0019.
+          raw.idmap: "both 0 0"
+        devices:
+          eth0:
+            type: nic
+            nictype: bridged
+            parent: lxdbr-ci
+            ipv4.address: 10.50.0.6
+          ghkey:
+            type: disk
+            source: /etc/ci-fleet/gh-app.pem
+            path: /app/keys/gh-app.pem
+            readonly: "true"
+
+      - name: turbo-cache
+        description: "Turbo-cache LXC: nginx caching proxy for npm/pypi/docker"
+        config:
+          # The cache only proxies HTTP and never runs nested containers.
+          security.nesting: "false"
+          # Map host UID 0 to container UID 0 so root inside the LXC can
+          # write to the host-root-owned bind-mounted cache directory at
+          # /var/lib/ci-fleet/turbo-cache (mounted as /var/cache/nginx).
+          # Without this LXD shifts UID 0 into a high unprivileged UID and
+          # the role's "Pre-create cache subdirectories" task fails with
+          # EACCES. nginx itself drops to www-data after init; the elevation
+          # is only used during cache directory creation. See ADR-0009.
+          raw.idmap: "both 0 0"
+        devices:
+          eth0:
+            type: nic
+            nictype: bridged
+            parent: lxdbr-ci
+            # Static IP matches the nftables allow rules in
+            # services_allowlist below. Changing this address requires
+            # updating the allowlist in lockstep.
+            ipv4.address: 10.50.0.20
+          cache_storage:
+            # Bind-mount the cache directory from the host so nginx's
+            # proxy_cache survives container restarts. Re-warming a cold
+            # cache is exactly the cost this phase exists to avoid; see
+            # ADR-0017.
+            type: disk
+            source: /var/lib/ci-fleet/turbo-cache
+            path: /var/cache/nginx
+
+    # CIDRs the workload bridge in this tenant must not reach.
+    # Pre-Phase-8a this lived in `ci_isolated_destinations` at the
+    # all-scope; moved here so each tenant owns its policy.
+    isolated_destinations:
+      - 10.0.0.0/24       # prod subnet (Postgres at 10.0.0.2, etc.)
+      # Add additional management CIDRs here.
+
+    # Specific high-value endpoints called out for explicit drop rules
+    # (defence-in-depth; the subnet drop above already covers them, but
+    # a per-endpoint rule makes the intent obvious in nft list ruleset).
+    isolated_endpoints:
+      - ip: 10.0.0.2
+        port: 5432  # prod Postgres
+      - ip: 10.0.0.2
+        port: 22    # prod host SSH
+
+    # Allow-listed (description, daddr, dport) entries the workload
+    # bridge may reach in this tenant's services bridge. Single source
+    # of truth for the nftables role's accept rules — the role reads
+    # this list and emits one accept rule per entry. Adding a service
+    # is a tenant-local edit followed by `lxd-substrate.yml`
+    # re-apply; no role changes.
+    services_allowlist:
+      - description: "auth-helper registration token endpoint"
+        daddr: "{{ auth_helper_ip }}"
+        dport: "{{ auth_helper_port }}"
+      - description: "turbo-cache npm proxy"
+        daddr: "{{ turbo_cache_ip }}"
+        dport: "{{ turbo_cache_npm_port }}"
+      - description: "turbo-cache pypi proxy"
+        daddr: "{{ turbo_cache_ip }}"
+        dport: "{{ turbo_cache_pypi_port }}"
+      - description: "turbo-cache docker registry mirror"
+        daddr: "{{ turbo_cache_ip }}"
+        dport: "{{ turbo_cache_docker_port }}"
+
+    # Runner fleet declaration. Pre-Phase-8a this lived in
+    # `runners.yml` at the lxd_hosts scope. Moved under the tenant so
+    # `runners.yml` (the playbook) stays a one-tenant entry point and
+    # bots get the same shape.
+    #
+    # Default fleet: 4× ci-light + 2× ci-heavy = 6 runners.
+    # Resource budget: 4×(2 vCPU + 4GB) + 2×(4 vCPU + 8GB)
+    #                = 16 vCPU committed, 32GB RAM committed.
+    # App-1 has 8C/16T and 128GB; CPU is intentionally overcommitted
+    # (CI is bursty) and memory is well within bounds. See ADR-0006
+    # for the class rationale and ADR-0013 for the count + naming
+    # rationale.
+    runners:
+      - name: runner-light-01
+        profile: ci-light
+        labels: "self-hosted,linux,app1,light"
+      - name: runner-light-02
+        profile: ci-light
+        labels: "self-hosted,linux,app1,light"
+      - name: runner-light-03
+        profile: ci-light
+        labels: "self-hosted,linux,app1,light"
+      - name: runner-light-04
+        profile: ci-light
+        labels: "self-hosted,linux,app1,light"
+      - name: runner-heavy-01
+        profile: ci-heavy
+        labels: "self-hosted,linux,app1,heavy,docker"
+      - name: runner-heavy-02
+        profile: ci-heavy
+        labels: "self-hosted,linux,app1,heavy,docker"
+
+    # Phase 8b: pool-with-watermarks autoscaler for the light-runner
+    # class. The static range 01-04 above is *protected* — the
+    # autoscaler never destroys those runners. The dynamic range
+    # 05-99 is managed (created on demand, destroyed when idle).
+    # Heavy runners and the bots tenant are out of scope; ADR-0024
+    # explains why heavy stays static.
+    #
+    # Operator knobs are deliberately small in number: the watermark
+    # model has its rationale in ADR-0022, and the values here are
+    # the after-a-week-of-operation tunables. Disable autoscaling
+    # entirely with `enabled: false` (the role then installs no
+    # service); the static fleet keeps running as before.
+    autoscaler:
+      enabled: true
+      min_light: 2
+      max_light: 8
+      scale_up_idle_threshold: 1
+      scale_up_for: 60
+      scale_down_idle_threshold: 3
+      scale_down_for: 600
+      static_range: [1, 4]
+      dynamic_range: [5, 99]
+      poll_interval: 15
+    # -------------------------------------------------------------
+    # runner_reconciler — host-level systemd timer that auto-heals
+    # light runners that GitHub has server-side de-registered while
+    # the LXC is alive (Phase 8x). See RUNBOOK "Runner agent crashed/
+    # deregistered" and ansible/roles/runner_reconciler/defaults/main.yml
+    # for tunable defaults (interval, backoff, target_classes).
+    runner_reconciler:
+      enabled: true
+
+  # ---------------------------------------------------------------
+  # bots tenant — TF2 trading bot fleet (Phase 8a, substrate-only).
+  #
+  # Phase 8a adds the substrate layer: lxdbr-bots bridge, bot-runner
+  # profile, six empty LXCs each with a node_exporter and a
+  # well-known state mount. The actual bot software (and any per-bot
+  # configuration / Steam credentials / inventory) is deployed by
+  # the autobot-fork-of-fork repo against these slots — substrate
+  # gets out of its way at the LXC boundary.
+  #
+  # No services_allowlist: the bots bridge has no companion services
+  # bridge in this tenant. Internet egress falls through default-
+  # accept (NAT'd via the host); cross-tenant traffic is dropped by
+  # the cross-tenant default-deny rules generated automatically from
+  # `tenants` at nftables apply time (see ADR-0021).
+  # ---------------------------------------------------------------
+  bots:
+    bridges:
+      - name: lxdbr-bots
+        description: "bot-fleet workload bridge — TF2 trading bots"
+        # 10.50.2.0/24 — keeps the substrate's per-tenant /24
+        # convention and stays well clear of prod (10.0.0.0/24) and
+        # the existing CI subnets (10.50.0.0/24, 10.50.1.0/24).
+        ipv4_address: "10.50.2.1/24"
+        ipv4_nat: true
+        # DHCP is left enabled on the bridge to keep the dnsmasq
+        # instance running (DNS resolution from within the LXCs
+        # falls through to it for the .bots.lxd zone). The pool
+        # itself is the tiered ephemeral band (.100-.200) and is
+        # presently unused: bot-01..bot-06 receive static IPs in
+        # the .10-.15 band declared per-instance below. See
+        # ADR-0021 "Tenant IP allocation strategy" and the DHCP
+        # known issue documented there. The pool is reserved for
+        # future ephemeral bot-tenant workloads if the underlying
+        # dnsmasq-on-lxdbr-bots issue is later resolved.
+        ipv4_dhcp: true
+        ipv4_dhcp_ranges: "10.50.2.100-10.50.2.200"
+        ipv6_address: none
+        dns_mode: managed
+        dns_domain: bots.lxd
+        firewall_zone: bots
+        role: workload
+        # Name length: lxdbr-bots is 10 chars, well under IFNAMSIZ
+        # (15-char interface name limit). The pattern stays
+        # lxdbr-<tenant>; tenants whose name pushes the prefix over
+        # 9 chars need an abbreviation. ADR-0014 has the precedent
+        # (`lxdbr-ci-runners` was rejected by the kernel at 16 chars).
+
+    profiles:
+      - name: bot-runner
+        description: "Bot-runner LXC: 1 vCPU / 1GB RAM, ready for bot software"
+        config:
+          # Bots do not run nested containers. Off by default keeps
+          # the kernel attack surface from the LXC the smallest the
+          # platform offers.
+          security.nesting: "false"
+          # 1 vCPU / 1GB matches the autobot-fork-of-fork repo's
+          # current per-bot resource model. Six bots = 6 vCPU / 6GB
+          # committed, well inside app-1's headroom (8C/16T, 128GB).
+          # If the bot software grows, the cap is bumped here and
+          # substrate-applied; the bots playbook recreates the LXCs.
+          limits.cpu: "1"
+          limits.memory: "1GB"
+        devices:
+          eth0:
+            type: nic
+            nictype: bridged
+            parent: lxdbr-bots
+        # The per-bot state bind-mount (/var/lib/ci-fleet/bots/<name>
+        # → /var/lib/bot inside the LXC) is added by the bot_runner
+        # role at apply time, not declared here. Profiles are
+        # shared across every LXC that uses them and the source
+        # path differs per-bot — declaring one source here would
+        # force every bot LXC to bind-mount the same host directory,
+        # which defeats the per-bot state isolation. See ADR-0021,
+        # "Why per-instance state isn't a profile concern."
+
+    isolated_destinations:
+      - 10.0.0.0/24       # prod subnet (same destinations the ci
+                          # tenant blocks; bots have no business
+                          # reaching prod either).
+
+    isolated_endpoints:
+      - ip: 10.0.0.2
+        port: 5432  # prod Postgres
+      - ip: 10.0.0.2
+        port: 22    # prod host SSH
+
+    # Bots make outbound HTTP(S) calls to Steam / community-market
+    # APIs over NAT'd egress; nothing on the local network needs to
+    # be allow-listed in Phase 8a. If a future intra-host service
+    # (e.g. a shared price-feed cache) lands, add an entry here and
+    # the nftables role's per-tenant allowlist picks it up.
+    services_allowlist: []
+
+    # Six empty bot slots. The autobot-fork-of-fork repo deploys bot
+    # software into these LXCs; substrate's job is creating the LXC,
+    # mounting per-bot state, and installing node_exporter. Naming
+    # mirrors the runner convention (zero-padded suffix); the slot
+    # name is the LXC name, the bind-mount path component, and the
+    # bot-software-side identity all at once.
+    #
+    # Each bot carries an explicit ipv4_address from the static-
+    # assignment band of the tiered allocation scheme above
+    # (10.50.2.10-10.50.2.49). The bot_runner role applies the IP
+    # as an instance-level eth0 device override at LXC creation
+    # time; the bot-runner profile only declares the bridge
+    # attachment (per-instance state and per-instance IP belong on
+    # the per-instance role's `devices:` block, not the shared
+    # profile — see ADR-0021 "Per-instance state isn't a profile
+    # concern"). Static rather than DHCP because dnsmasq on
+    # lxdbr-bots does not currently respond to DHCP requests; see
+    # ADR-0021's DHCP known issue. Adding a bot is a matter of
+    # appending a slot here with the next free .10-.49 address.
+    bots:
+      - name: bot-01
+        ipv4_address: "10.50.2.10"
+      - name: bot-02
+        ipv4_address: "10.50.2.11"
+      - name: bot-03
+        ipv4_address: "10.50.2.12"
+      - name: bot-04
+        ipv4_address: "10.50.2.13"
+      - name: bot-05
+        ipv4_address: "10.50.2.14"
+      - name: bot-06
+        ipv4_address: "10.50.2.15"
+
+  # ---------------------------------------------------------------
+  # deploy tenant — runner fleet for deploying workload software
+  # into other tenants (autobot-fork-of-fork → bots tenant today).
+  # ADR-0030 explains the placement rationale (separate blast
+  # radius from CI; explicit cross-tenant allow into bots:22).
+  # ---------------------------------------------------------------
+  deploy:
+    bridges:
+      - name: "{{ deploy_bridge_name }}"
+        description: "deploy-fleet workload bridge — bot-deploy runner LXC"
+        # 10.50.3.0/24 — keeps the substrate's per-tenant /24
+        # convention. Same tiered allocation: .10-.49 static, .100-.200 DHCP.
+        ipv4_address: "10.50.3.1/24"
+        ipv4_nat: true
+        ipv4_dhcp: true
+        ipv4_dhcp_ranges: "10.50.3.100-10.50.3.200"
+        ipv6_address: none
+        dns_mode: managed
+        dns_domain: deploy.lxd
+        firewall_zone: deploy
+        role: workload
+
+    profiles:
+      - name: bot-deploy
+        description: "Bot-deploy runner LXC: 2 vCPU / 2GB RAM, ansible + actions-runner"
+        config:
+          # actions-runner doesn't need nesting; ansible against
+          # remote LXCs uses SSH (not lxc exec). Off keeps the
+          # kernel attack surface minimal.
+          security.nesting: "false"
+          # 2 vCPU / 2GB matches a light runner — ansible-playbook
+          # against 6 bot LXCs is not resource-heavy. If multi-bot
+          # parallel deploys land later, bump here.
+          limits.cpu: "2"
+          limits.memory: "2GB"
+        devices:
+          eth0:
+            type: nic
+            nictype: bridged
+            parent: "{{ deploy_bridge_name }}"
+            ipv4.address: "{{ bot_deploy_runner_ip }}"
+
+    # Same isolated destinations as ci/bots — deploy has no business
+    # reaching prod or management endpoints either.
+    isolated_destinations:
+      - 10.0.0.0/24
+
+    isolated_endpoints:
+      - ip: 10.0.0.2
+        port: 5432
+      - ip: 10.0.0.2
+        port: 22
+
+    # In-tenant services_allowlist is empty: deploy has no companion
+    # services bridge today. The runner registration call to
+    # auth-helper happens against the ci tenant's services bridge
+    # via cross-tenant allow (declared below).
+    services_allowlist: []
+
+    # The substrate's only sanctioned cross-tenant access. The
+    # bot-deploy runner needs:
+    #   1. SSH to bot LXCs (10.50.2.10..15) to apply Ansible
+    #      against them (autobot-fork-of-fork milestone 1).
+    #   2. HTTP to the auth-helper LXC for runner registration
+    #      tokens (same flow as ci-tenant runners).
+    # Each entry pins src bridge, dst bridge, dst IPs, and dport.
+    # Nothing else can cross tenants without an explicit entry.
+    cross_tenant_allowlist:
+      - description: "bot-deploy runner → bot LXCs SSH"
+        dst_tenant: bots
+        dst_ips:
+          - 10.50.2.10
+          - 10.50.2.11
+          - 10.50.2.12
+          - 10.50.2.13
+          - 10.50.2.14
+          - 10.50.2.15
+        dport: 22
+      - description: "bot-deploy runner → auth-helper registration tokens"
+        dst_tenant: ci
+        dst_ips:
+          - "{{ auth_helper_ip }}"
+        dport: "{{ auth_helper_port }}"
+
+    # The bot-deploy runner. Registered org-wide via auth-helper
+    # (label-based routing per ADR-0030). The labels match the ci
+    # tenant's pattern (self-hosted,linux,app1,<class>) so future
+    # ansible against this runner pool can target by class label.
+    # Runner ansible install carried via runner_extra_packages.
+    runners:
+      - name: bot-deploy-01
+        profile: bot-deploy
+        labels: "self-hosted,linux,app1,bot-deploy"
+        extra_packages:
+          - ansible
+          - openssh-client
+
+# ------------------------------------------------------------------
+# Derived flat lists consumed by substrate roles. The substrate
+# (lxd_bridge, lxd_profile) keeps its existing inputs unchanged;
+# `tag_tenants` flattens the tenant dict and stamps each entry with
+# its origin tenant so policy roles can scope without re-walking.
+# ------------------------------------------------------------------
+
+lxd_bridges: "{{ tenants | tag_tenants('bridges') }}"
+lxd_profiles: "{{ tenants | tag_tenants('profiles') }}"
+
+# Workload-instance lists consumed by per-tenant playbooks.
+# `runners.yml` (playbook) iterates `runners`; `bots.yml` (playbook)
+# iterates `bots`. Both are derived back from the tenant dict so
+# the tenant declaration stays the source of truth.
+runners: "{{ tenants.ci.runners | default([]) }}"
+bots: "{{ tenants.bots.bots | default([]) }}"
+deploy_runners: "{{ tenants.deploy.runners | default([]) }}"
+
+# Phase 8b: autoscaler config for the ci tenant. Same source-of-
+# truth pattern as runners/bots above — the role and the playbook
+# read this top-level key so they don't have to re-walk the tenant
+# dict at apply time.
+ci_autoscaler: "{{ tenants.ci.autoscaler | default({}) }}"
+ci_runner_reconciler: "{{ tenants.ci.runner_reconciler | default({}) }}"
+
+lxd_storage_pools_required:
+  - name: default

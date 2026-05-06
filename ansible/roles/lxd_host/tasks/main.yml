@@ -1,0 +1,119 @@
+---
+# lxd_host: validates the LXD daemon is installed, initialised, and
+# usable. Does NOT install LXD or run `lxd init` — substrate adopts an
+# already-prepared host. Pool creation lives in a future phase
+# (lxd_storage_create); this role only checks that the declared
+# default pool exists.
+
+- name: Locate the lxc client binary
+  ansible.builtin.command: which lxc
+  register: lxd_host_lxc_path
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Fail if lxc client is missing
+  ansible.builtin.fail:
+    msg: >-
+      lxc client not found on PATH. Install LXD (snap install lxd or
+      apt install lxd) and run `lxd init` before applying substrate.
+  when:
+    - lxd_required | bool
+    - lxd_host_lxc_path.rc != 0
+
+- name: Read LXD daemon version
+  ansible.builtin.command: lxc version
+  register: lxd_host_version_raw
+  changed_when: false
+  check_mode: false
+
+- name: Parse LXD client/server versions
+  ansible.builtin.set_fact:
+    lxd_host_client_version: >-
+      {{
+        (lxd_host_version_raw.stdout
+         | regex_search('Client version:\s*(\S+)', '\1')
+         | first | default('0.0'))
+      }}
+    lxd_host_server_version: >-
+      {{
+        (lxd_host_version_raw.stdout
+         | regex_search('Server version:\s*(\S+)', '\1')
+         | first | default('0.0'))
+      }}
+
+- name: Warn if LXD server is older than the supported floor
+  ansible.builtin.debug:
+    msg: >-
+      LXD server version {{ lxd_host_server_version }} is older than the
+      supported floor {{ lxd_required_version_min }}. Substrate roles
+      may behave unexpectedly. Consider `snap refresh lxd
+      --channel={{ lxd_required_version_min }}/stable`.
+  when:
+    - lxd_host_server_version is version('0.0', '>')
+    - lxd_host_server_version is version(lxd_required_version_min, '<')
+
+- name: Verify daemon is reachable (lxc info)
+  ansible.builtin.command: lxc info
+  register: lxd_host_info
+  changed_when: false
+  failed_when: lxd_host_info.rc != 0
+  check_mode: false
+
+- name: Detect whether `lxd init` has been run
+  ansible.builtin.command: lxc profile show default
+  register: lxd_host_default_profile
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Fail if LXD has not been initialised
+  ansible.builtin.fail:
+    msg: >-
+      LXD does not have a `default` profile, which means `lxd init` has
+      not been run on this host. Substrate adopts an initialised host;
+      run `sudo lxd init --auto` (or interactive) and re-apply.
+  when: lxd_host_default_profile.rc != 0
+
+- name: Look up operator user's group memberships
+  ansible.builtin.getent:
+    database: group
+    key: lxd
+  register: lxd_host_lxd_group
+  failed_when: false
+
+- name: Warn if operator user is not in the lxd group
+  ansible.builtin.debug:
+    msg: >-
+      User '{{ lxd_operator_user }}' is not in the `lxd` group.
+      Substrate will continue (the playbook may have other privileges),
+      but day-2 `lxc` commands as this user will need sudo. Run
+      `sudo usermod -aG lxd {{ lxd_operator_user }}` and re-login to fix.
+  when:
+    - lxd_host_lxd_group.ansible_facts is defined
+    - >-
+      lxd_operator_user not in
+      (lxd_host_lxd_group.ansible_facts.getent_group['lxd'][2]
+       | default('')
+       | split(','))
+
+- name: List existing storage pools
+  ansible.builtin.command: lxc storage list --format=csv
+  register: lxd_host_pools
+  changed_when: false
+  check_mode: false
+
+- name: Fail if the declared default storage pool is missing
+  ansible.builtin.fail:
+    msg: >-
+      Declared default storage pool '{{ lxd_default_storage_pool }}'
+      does not exist on this host. Substrate does not create pools
+      (see ADR-0010 and the future lxd_storage_create phase). Create
+      it manually with `lxc storage create {{ lxd_default_storage_pool }}
+      dir` (or your preferred backend) and re-apply.
+  when: >-
+    lxd_default_storage_pool not in
+    (lxd_host_pools.stdout_lines
+     | map('split', ',')
+     | map('first')
+     | list)

@@ -1,0 +1,278 @@
+---
+# Install Prometheus node_exporter into the LXC named by
+# node_exporter_target_container, or on the local host if that
+# variable equals the special value "_host".
+#
+# In-LXC path: pinned binary release, SHA256-verified before
+# extraction, installed under /usr/local/bin/node_exporter, supervised
+# by a role-rendered systemd unit on 0.0.0.0:9100.
+#
+# Host path: opt-in via node_exporter_install_on_host (default false).
+# Most production hosts already run a host-level node_exporter owned
+# by the integration team's existing monitoring; a second one collides
+# on :9100 and bricks the role. When the flag is false and target is
+# "_host", the host-path branch only performs idempotent cleanup of
+# any apt-managed prometheus-node-exporter that a prior run installed.
+# When the flag is true, apt installs prometheus-node-exporter — the
+# Ubuntu package fits the existing host's apt-managed surface
+# (nftables, ufw, lxd are likewise apt).
+
+- name: Fail if node_exporter_target_container is not set
+  ansible.builtin.fail:
+    msg: >-
+      node_exporter_target_container must be set (either the name of
+      the LXC to install into, or the literal "_host" to install via
+      apt on the local host).
+  when: node_exporter_target_container | default('') == ''
+
+# ---- Host path -----------------------------------------------------
+
+# Inspect dpkg state once so install + cleanup branches can both
+# decide based on the same snapshot. Safe to run unconditionally on
+# the host branch: dpkg-query is read-only.
+- name: Check whether prometheus-node-exporter is currently installed (host path)
+  ansible.builtin.command: dpkg-query -W -f='${Status}' prometheus-node-exporter
+  register: _host_pkg_status
+  changed_when: false
+  failed_when: false
+  when: node_exporter_target_container == "_host"
+
+- name: Install prometheus-node-exporter via apt (host path)
+  ansible.builtin.apt:
+    name: prometheus-node-exporter
+    state: present
+    update_cache: true
+  when:
+    - node_exporter_target_container == "_host"
+    - node_exporter_install_on_host | bool
+
+- name: Ensure prometheus-node-exporter is enabled and running (host path)
+  ansible.builtin.systemd:
+    name: prometheus-node-exporter
+    enabled: true
+    state: started
+  when:
+    - node_exporter_target_container == "_host"
+    - node_exporter_install_on_host | bool
+    - not ansible_check_mode
+
+- name: Verify host /metrics serves node_cpu_seconds_total
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ node_exporter_listen_port }}/metrics"
+    status_code: 200
+    return_content: true
+  register: _host_metrics
+  retries: "{{ node_exporter_health_retries }}"
+  delay: "{{ node_exporter_health_delay }}"
+  until:
+    - _host_metrics.status == 200
+    - "'node_cpu_seconds_total' in _host_metrics.content"
+  when:
+    - node_exporter_target_container == "_host"
+    - node_exporter_install_on_host | bool
+    - not ansible_check_mode
+
+# ---- Host-path cleanup --------------------------------------------
+# When install_on_host is false (the default) and a prior run of this
+# role apt-installed prometheus-node-exporter on the host, remove it.
+# The :9100 collision with the integration team's existing host
+# node_exporter leaves the apt-installed unit in a failed state;
+# the cleanup below stops the unit and purges the package so the
+# host's only node_exporter is the integration team's.
+#
+# Idempotent: gated on dpkg reporting "install ok installed". When
+# the package is absent (nominal post-cleanup state), both tasks
+# skip — re-runs do not toggle the package on/off.
+
+- name: Stop prometheus-node-exporter before removal (host cleanup)
+  ansible.builtin.systemd:
+    name: prometheus-node-exporter
+    state: stopped
+    enabled: false
+  when:
+    - node_exporter_target_container == "_host"
+    - not (node_exporter_install_on_host | bool)
+    - "'install ok installed' in (_host_pkg_status.stdout | default(''))"
+    - not ansible_check_mode
+
+- name: Remove prometheus-node-exporter apt package (host cleanup)
+  ansible.builtin.apt:
+    name: prometheus-node-exporter
+    state: absent
+    purge: true
+  when:
+    - node_exporter_target_container == "_host"
+    - not (node_exporter_install_on_host | bool)
+    - "'install ok installed' in (_host_pkg_status.stdout | default(''))"
+
+# ---- LXC path ------------------------------------------------------
+
+- name: Wait for LXC to be exec-reachable
+  ansible.builtin.command: lxc exec {{ node_exporter_target_container }} -- true
+  changed_when: false
+  retries: 12
+  delay: 2
+  register: _lxc_ready
+  until: _lxc_ready.rc == 0
+  when: node_exporter_target_container != "_host"
+
+- name: Check existing node_exporter version in the LXC
+  # Idempotency gate: if the binary at the pinned version is already
+  # present we skip download + extract, keeping re-applies fast.
+  ansible.builtin.command: >-
+    lxc exec {{ node_exporter_target_container }} --
+    bash -lc 'test -x {{ node_exporter_install_dir }}/node_exporter &&
+    {{ node_exporter_install_dir }}/node_exporter --version 2>&1
+    | head -n1 | awk "{print \$3}"'
+  register: _existing_version
+  changed_when: false
+  failed_when: false
+  when: node_exporter_target_container != "_host"
+
+- name: Ensure node_exporter system user exists in the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ node_exporter_target_container }} --
+    bash -lc 'id -u {{ node_exporter_user }} >/dev/null 2>&1 ||
+    useradd --system --no-create-home --shell /usr/sbin/nologin
+    {{ node_exporter_user }}'
+  register: _user
+  changed_when: _user.rc == 0 and _user.stderr == ""
+  when: node_exporter_target_container != "_host"
+
+- name: Install curl + tar inside the LXC (download deps)
+  ansible.builtin.shell: |
+    lxc exec {{ node_exporter_target_container }} -- bash -c '
+      set -e
+      need_install=0
+      for pkg in curl tar ca-certificates; do
+        dpkg-query -W -f="${Status}" "$pkg" 2>/dev/null \
+          | grep -q "install ok installed" \
+          || need_install=1
+      done
+      if [ "$need_install" -eq 1 ]; then
+        apt-get update -y
+        DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          curl tar ca-certificates
+        echo CHANGED
+      else
+        echo ALREADY_INSTALLED
+      fi
+    '
+  args:
+    executable: /bin/bash
+  register: _deps
+  changed_when: "'CHANGED' in _deps.stdout"
+  when: node_exporter_target_container != "_host"
+
+- name: Download node_exporter tarball into the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ node_exporter_target_container }} --
+    bash -lc 'curl --fail --silent --show-error --location
+    --output /tmp/{{ node_exporter_tarball }}
+    {{ node_exporter_url }}'
+  changed_when: true
+  when:
+    - node_exporter_target_container != "_host"
+    - _existing_version.stdout | trim != node_exporter_version
+
+- name: Verify SHA256 of node_exporter tarball
+  # The role refuses to extract a tarball whose hash doesn't match
+  # the pinned value. Same threat-model rationale as github_runner's
+  # actions-runner pin: this is the only line standing between
+  # "downloads from github releases" and "extracts arbitrary code".
+  ansible.builtin.command: >-
+    lxc exec {{ node_exporter_target_container }} --
+    bash -lc 'echo "{{ node_exporter_sha256 }}  /tmp/{{ node_exporter_tarball }}"
+    | sha256sum --check --status'
+  changed_when: false
+  when:
+    - node_exporter_target_container != "_host"
+    - _existing_version.stdout | trim != node_exporter_version
+
+- name: Extract node_exporter binary into /usr/local/bin
+  ansible.builtin.command: >-
+    lxc exec {{ node_exporter_target_container }} --
+    bash -lc 'tar -xzf /tmp/{{ node_exporter_tarball }} -C /tmp &&
+    install -o root -g root -m 0755
+    /tmp/node_exporter-{{ node_exporter_version }}.{{ node_exporter_arch }}/node_exporter
+    {{ node_exporter_install_dir }}/node_exporter &&
+    rm -rf /tmp/node_exporter-{{ node_exporter_version }}.{{ node_exporter_arch }}
+    /tmp/{{ node_exporter_tarball }}'
+  changed_when: true
+  when:
+    - node_exporter_target_container != "_host"
+    - _existing_version.stdout | trim != node_exporter_version
+
+- name: Render node_exporter systemd unit on the host (LXC path)
+  ansible.builtin.template:
+    src: node_exporter.service.j2
+    dest: "/var/lib/ci-fleet/node-exporter-{{ node_exporter_target_container }}.service"
+    owner: root
+    group: root
+    mode: "0644"
+  register: _unit_rendered
+  when: node_exporter_target_container != "_host"
+
+- name: Push node_exporter systemd unit into the LXC
+  ansible.builtin.shell: |
+    set -e
+    src=/var/lib/ci-fleet/node-exporter-{{ node_exporter_target_container }}.service
+    dst={{ node_exporter_unit_path }}
+    have=$(lxc exec {{ node_exporter_target_container }} -- bash -c "md5sum $dst 2>/dev/null | awk '{print \$1}'" || true)
+    want=$(md5sum "$src" | awk '{print $1}')
+    if [ "$have" != "$want" ]; then
+      lxc file push --uid 0 --gid 0 --mode 0644 "$src" {{ node_exporter_target_container }}"$dst"
+      echo CHANGED
+    else
+      echo OK
+    fi
+  args:
+    executable: /bin/bash
+  register: _unit_push
+  changed_when: "'CHANGED' in _unit_push.stdout"
+  when: node_exporter_target_container != "_host"
+
+- name: Reload systemd inside the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ node_exporter_target_container }} -- systemctl daemon-reload
+  changed_when: true
+  when:
+    - node_exporter_target_container != "_host"
+    - _unit_push is changed
+
+- name: Enable + start node_exporter inside the LXC
+  ansible.builtin.command: >-
+    lxc exec {{ node_exporter_target_container }} --
+    systemctl enable --now node_exporter.service
+  register: _unit_enable
+  changed_when: _unit_enable.rc == 0 and 'Created symlink' in _unit_enable.stderr
+  when: node_exporter_target_container != "_host"
+
+- name: Restart node_exporter if unit changed
+  ansible.builtin.command: >-
+    lxc exec {{ node_exporter_target_container }} --
+    systemctl restart node_exporter.service
+  changed_when: true
+  when:
+    - node_exporter_target_container != "_host"
+    - _unit_push is changed
+
+- name: Verify LXC /metrics serves node_cpu_seconds_total
+  # Folded scalar (>-) joins lines with spaces so the URL and pipe
+  # stay on the same shell command line. The pipe semantics live
+  # inside the double-quoted string passed to bash -lc; without that
+  # outer quoting the literal-block form (|) splits the URL onto its
+  # own line and curl receives no URL.
+  ansible.builtin.shell: >-
+    lxc exec {{ node_exporter_target_container }} -- bash -lc
+    "curl --fail --silent --show-error --max-time 5
+    http://127.0.0.1:{{ node_exporter_listen_port }}/metrics
+    | grep -q '^node_cpu_seconds_total'"
+  register: _lxc_metrics
+  retries: "{{ node_exporter_health_retries }}"
+  delay: "{{ node_exporter_health_delay }}"
+  until: _lxc_metrics.rc == 0
+  changed_when: false
+  when:
+    - node_exporter_target_container != "_host"
+    - not ansible_check_mode

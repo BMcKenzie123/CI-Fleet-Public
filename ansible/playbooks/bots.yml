@@ -1,0 +1,44 @@
+---
+# Deploy the bots tenant fleet (Phase 8a, substrate-only).
+#
+# The set of bots is declared in inventory at
+# `tenants.bots.bots` (surfaced as the top-level `bots` list via the
+# derivation in group_vars/lxd_hosts/tenants.yml). This playbook
+# iterates that list and applies the bot_runner role once per
+# entry. Adding or removing a bot is an inventory edit; no playbook
+# changes required.
+#
+# Substrate-only: this playbook creates the LXC slots and installs
+# node_exporter. Bot software (the trading agent itself) is
+# deployed by the autobot-fork-of-fork repo against the slots this
+# playbook creates — substrate hands off at the LXC + state-mount +
+# node_exporter boundary. See ADR-0021.
+#
+# Does not need to run after every substrate apply: bot LXCs persist
+# across substrate re-applies (the bot-runner profile change would
+# require it, but a no-change profile re-render does not). Re-running
+# this playbook on an already-provisioned fleet reports 0 changed.
+#
+# Independent of runners.yml; both consume the same substrate. The
+# runners playbook is the ci tenant's per-instance entry point;
+# this is the bots tenant's. Future tenants follow the same pattern
+# (one playbook per tenant, each iterating its tenant's instance
+# list).
+- name: Deploy bots tenant
+  hosts: app1
+  connection: local
+  become: true
+  tags: [bots]
+  tasks:
+    - name: Apply bot_runner role per declared bot slot
+      ansible.builtin.include_role:
+        name: bot_runner
+      vars:
+        bot_name: "{{ item.name }}"
+        # Static IP from the inventory's tiered allocation band
+        # (.10-.49 on lxdbr-bots). Required by the role; DHCP on
+        # lxdbr-bots does not work today (ADR-0021 known issue).
+        bot_ipv4_address: "{{ item.ipv4_address }}"
+      loop: "{{ bots }}"
+      loop_control:
+        label: "{{ item.name }}"

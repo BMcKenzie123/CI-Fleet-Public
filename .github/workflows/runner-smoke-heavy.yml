@@ -1,0 +1,37 @@
+---
+# Smoke test for the heavy runner class. Verifies both that a ci-heavy
+# LXC picked up the job AND that Docker-in-LXD works inside it. The
+# `docker run --rm hello-world` step is the one that proves the whole
+# nesting + docker-ce + docker.sock + group-membership chain is wired
+# correctly — if any link is broken, this step fails with a clear
+# message.
+#
+# Triggers:
+#   - workflow_dispatch — operator runs `gh workflow run runner-smoke-heavy.yml`
+#     after deploying or rotating a heavy runner.
+#   - push to main, but only when this file changes.
+name: Runner smoke test (heavy)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/runner-smoke-heavy.yml
+
+jobs:
+  hello:
+    runs-on: [self-hosted, linux, app1, heavy, docker]
+    steps:
+      - name: Identity
+        run: echo "Hello from $(hostname) (heavy) running as $(whoami)"
+      - name: Docker client + daemon reachable
+        run: docker version
+      - name: Docker can pull and run a container
+        run: docker run --rm hello-world
+      - name: CPU count (expect 4 from ci-heavy profile)
+        run: grep -c ^processor /proc/cpuinfo
+      - name: Memory (expect ~8GB from ci-heavy profile)
+        run: free -h | grep Mem
+      - name: Runner env
+        run: env | grep -i runner | sort

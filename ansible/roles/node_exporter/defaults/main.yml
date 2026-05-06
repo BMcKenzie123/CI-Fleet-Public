@@ -1,0 +1,61 @@
+---
+# node_exporter — install Prometheus' OS-level exporter inside an LXC
+# (or on the host, via the same role with target_container set to
+# the special value "_host").
+#
+# Defaults assume install-inside-an-LXC. Caller supplies
+# node_exporter_target_container; the role's tasks lxc-exec into it
+# unless target is "_host", in which case the steps run on the host
+# directly via apt.
+
+# The LXC the exporter is installed into. Set by the caller (each
+# workload role include_roles: node_exporter with this overridden).
+# The special value "_host" runs the host-path branch (apt
+# install/cleanup), gated by node_exporter_install_on_host below.
+node_exporter_target_container: ""
+
+# Whether the host-path branch should install prometheus-node-exporter
+# on app-1 itself. Off by default: ci-fleet's observability scope is
+# per-LXC node_exporters, and most production hosts already run a
+# node_exporter owned by the integration team's existing host
+# monitoring stack. Installing a competing one collides on :9100.
+# When false (default) and the role is invoked with target=_host, the
+# host-path branch only performs idempotent cleanup of any apt-managed
+# prometheus-node-exporter that a prior over-reaching run installed.
+# Set to true on hosts that genuinely need ci-fleet to own host
+# metrics (deliberate opt-in).
+node_exporter_install_on_host: false
+
+# Pinned release for the in-LXC binary install. Bumping is a
+# deliberate PR; SHA256 is verified against the downloaded tarball
+# before extraction. Source of truth for current pin:
+# https://github.com/prometheus/node_exporter/releases
+node_exporter_version: "1.8.2"
+node_exporter_arch: "linux-amd64"
+node_exporter_sha256: "6809dd0b3ec45fd6e992c19071d6b5253aed3ead7bf0686885a51d85c6643c66"
+
+# Listen socket. 0.0.0.0:9100 means the bridge IP serves /metrics to
+# the host scraper. The nftables role's `inet ci_fleet` table doesn't
+# filter host→container traffic, so no services-allowlist update is
+# needed; workloads on a tenant's workload bridge cannot reach this
+# port on another tenant's bridge (cross-tenant default-deny) and
+# the in-tenant runners→services drop catches everything that isn't
+# allow-listed.
+node_exporter_listen_addr: "0.0.0.0"
+node_exporter_listen_port: 9100
+
+# In-LXC layout. Binary in /usr/local/bin so it does not collide
+# with any apt-installed prometheus-node-exporter. The systemd
+# unit, service user, and tarball are role-managed.
+node_exporter_user: "node_exporter"
+node_exporter_install_dir: "/usr/local/bin"
+node_exporter_unit_path: "/etc/systemd/system/node_exporter.service"
+
+# Derived URL + filename.
+node_exporter_tarball: "node_exporter-{{ node_exporter_version }}.{{ node_exporter_arch }}.tar.gz"
+node_exporter_url: >-
+  https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/{{ node_exporter_tarball }}
+
+# Health check.
+node_exporter_health_retries: 10
+node_exporter_health_delay: 2

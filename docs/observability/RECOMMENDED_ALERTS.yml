@@ -1,0 +1,267 @@
+---
+# Drop-in Prometheus alert rules for ci-fleet (Phase 7).
+#
+# Place this file in the integration team's Prometheus rules
+# directory (e.g. /etc/prometheus/rules.d/ci-fleet.yml) and reload.
+# Tune thresholds based on AlertManager routing; the values here
+# are conservative defaults aimed at "page when fleet capacity
+# would be impacted, warn when something needs attention soon".
+#
+# Each alert has a `runbook` annotation pointing into ci-fleet's
+# RUNBOOK.md. Severity uses the standard {info, warning, critical}
+# triplet — re-map as needed.
+
+groups:
+  - name: ci-fleet-availability
+    interval: 30s
+    rules:
+      - alert: CiFleetRunnerOffline
+        # An online runner that drops offline for 5+ minutes is
+        # almost always the runner agent crashed / went defunct /
+        # got server-side de-registered by GitHub — the LXC is alive
+        # but the agent is not connected. The two-armed expression
+        # is functionally equivalent to a class-agnostic `== 0` but
+        # makes the supported tiers explicit so a stray third tier
+        # (e.g. an experimental class) doesn't page on this alert.
+        expr: |
+          ci_fleet_runner_online{runner_class="light"} == 0
+          or ci_fleet_runner_online{runner_class="heavy"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: ci-fleet
+        annotations:
+          summary: "{{ $labels.name }} offline for 5+ minutes"
+          description: |
+            Runner {{ $labels.name }} (class {{ $labels.runner_class }})
+            is reporting offline to GitHub. The LXC may be alive but
+            the agent is not connected. Investigation:
+              1. lxc info {{ $labels.name }}
+              2. lxc exec {{ $labels.name }} -- systemctl status github-runner
+              3. lxc exec {{ $labels.name }} -- pgrep -af Runner.Listener
+            Recovery: re-run ansible/playbooks/runners.yml --diff
+            See RUNBOOK "Runner agent crashed/deregistered" section.
+          runbook: "https://github.com/bmckenziedev/ci-fleet/blob/main/RUNBOOK.md#runner-agent-recovery"
+
+      - alert: CiFleetAuthHelperDown
+        expr: up{job="ci-fleet",service="auth-helper"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          service: ci-fleet
+        annotations:
+          summary: "auth-helper is unreachable"
+          description: >-
+            No new runners can register. Existing runners continue
+            until their next ephemeral re-spawn, then the entire
+            fleet starts to drain.
+          runbook: "https://github.com/bmckenziedev/ci-fleet/blob/main/RUNBOOK.md#observability"
+
+      - alert: CiFleetRunnerExporterDown
+        # Exporter going down is a visibility outage, not a fleet
+        # outage. Warn-level so the on-call sees it without paging.
+        expr: up{job="ci-fleet",service="github-runner-exporter"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: ci-fleet
+        annotations:
+          summary: "github-runner-exporter is unreachable"
+          description: >-
+            Runner state metrics are no longer flowing; the actual
+            runner fleet may be fine. Investigate before assuming
+            the fleet is degraded.
+          runbook: "https://github.com/bmckenziedev/ci-fleet/blob/main/RUNBOOK.md#observability"
+
+      - alert: CiFleetCacheDown
+        expr: up{job="ci-fleet",service="turbo-cache"} == 0
+        for: 2m
+        labels:
+          severity: warning
+          service: ci-fleet
+        annotations:
+          summary: "turbo-cache nginx exporter unreachable"
+          description: >-
+            The nginx exporter sidecar is down; nginx itself may
+            still be serving cache traffic. If both nginx and the
+            sidecar are down, npm/pip jobs fail (see ADR-0018:
+            cache-down semantics).
+          runbook: "https://github.com/bmckenziedev/ci-fleet/blob/main/RUNBOOK.md#recover-from-turbo-cache-down"
+
+      - alert: CiFleetRunnerStateStale
+        # The exporter is reachable but its poll has not advanced
+        # in 5 minutes. Either the GitHub API is unreachable or the
+        # poll loop is stuck.
+        expr: |
+          time() - ci_fleet_runner_status_last_updated_timestamp_seconds > 300
+        for: 0m
+        labels:
+          severity: warning
+          service: ci-fleet
+        annotations:
+          summary: "github-runner-exporter has stale data (>5 min)"
+          description: >-
+            The exporter is up but its most recent successful poll of
+            the GitHub API is more than 5 minutes old. Check
+            `ci_fleet_github_api_requests_total{result="error"}` and
+            the exporter's logs.
+          runbook: "https://github.com/bmckenziedev/ci-fleet/blob/main/RUNBOOK.md#observability"
+
+  - name: ci-fleet-saturation
+    interval: 30s
+    rules:
+      - alert: CiFleetRunnerCpuHigh
+        expr: |
+          100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{job="ci-fleet-node",mode="idle"}[5m]))) > 90
+        for: 10m
+        labels:
+          severity: info
+          service: ci-fleet
+        annotations:
+          summary: "{{ $labels.instance }} CPU > 90% for 10+ min"
+          description: >-
+            Sustained CPU saturation. For runner LXCs this can be a
+            legitimately busy build; for service LXCs (auth-helper,
+            github-runner-exporter, turbo-cache) it usually warrants
+            investigation.
+
+      - alert: CiFleetRunnerMemoryPressure
+        expr: |
+          node_memory_MemAvailable_bytes{job="ci-fleet-node"} /
+          node_memory_MemTotal_bytes{job="ci-fleet-node"} < 0.10
+        for: 10m
+        labels:
+          severity: warning
+          service: ci-fleet
+        annotations:
+          summary: "{{ $labels.instance }} < 10% memory available"
+          description: >-
+            Sustained memory pressure. ci-light has 4GB caps; this
+            usually means a build is over-provisioned for that class.
+
+      - alert: CiFleetCacheDiskFilling
+        # turbo-cache's bind-mount lives at /var/cache/nginx inside
+        # the LXC. proxy_cache_path enforces soft caps via max_size,
+        # but a misconfigured zone (or zones summing above
+        # the host disk's capacity) can still fill.
+        expr: |
+          node_filesystem_avail_bytes{job="ci-fleet-node",mountpoint="/var/cache/nginx"} /
+          node_filesystem_size_bytes{job="ci-fleet-node",mountpoint="/var/cache/nginx"} < 0.20
+        for: 30m
+        labels:
+          severity: warning
+          service: ci-fleet
+        annotations:
+          summary: "turbo-cache disk < 20% available"
+          description: >-
+            Reduce `max_size` in nginx `proxy_cache_path` directives
+            (roles/turbo_cache/defaults/main.yml) or shorten
+            `inactive` TTL.
+
+  - name: ci-fleet-autoscaler
+    interval: 30s
+    rules:
+      - alert: CiFleetAutoscalerDown
+        # Phase 8b autoscaler. Service down for 5+ minutes means
+        # no scale events fire — existing runners keep working,
+        # but a load spike will sit in the queue. Warn-level: the
+        # static fleet absorbs a lot before this becomes critical.
+        expr: up{job="ci-fleet",service="ci-fleet-autoscaler"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          service: ci-fleet
+        annotations:
+          summary: "ci-fleet-autoscaler is unreachable"
+          description: >-
+            The autoscaler systemd service on app-1 is not
+            responding. The static fleet keeps serving jobs but
+            scale-up/down stops. Check `systemctl status
+            ci-fleet-autoscaler` on app-1.
+          runbook: "https://github.com/bmckenziedev/ci-fleet/blob/main/RUNBOOK.md#autoscaler-operations"
+
+      - alert: CiFleetAutoscalerErrorRate
+        # > 5 % of scale subprocess invocations failing over 10 min.
+        # Most likely causes: ansible-playbook auth chain (vault key,
+        # missing creds), nuke-runner.sh exit code 3+, or the
+        # github-runner-exporter signal source flapping.
+        expr: |
+          (
+            rate(ci_fleet_autoscaler_runner_creations_total{result="error"}[10m])
+            + rate(ci_fleet_autoscaler_runner_deletions_total{result="error"}[10m])
+          )
+          /
+          clamp_min(
+            rate(ci_fleet_autoscaler_runner_creations_total[10m])
+              + rate(ci_fleet_autoscaler_runner_deletions_total[10m]),
+            0.001
+          )
+          > 0.05
+        for: 10m
+        labels:
+          severity: warning
+          service: ci-fleet
+        annotations:
+          summary: "autoscaler scale subprocess error rate > 5 % for 10 min"
+          description: >-
+            More than 5 % of scale-up / scale-down subprocess
+            invocations are failing. Inspect the autoscaler's
+            journal (`journalctl -u ci-fleet-autoscaler`) for the
+            ansible-playbook stderr; a stuck or partly-applied
+            scale event may need manual cleanup.
+          runbook: "https://github.com/bmckenziedev/ci-fleet/blob/main/RUNBOOK.md#autoscaler-operations"
+
+      - alert: CiFleetAutoscalerStuck
+        # The in-flight gauge is 1 while a scale subprocess runs.
+        # ansible-playbook for a fresh light runner is ~30s on a
+        # warm host, ~2 min on a cold one. > 5 min is wedged.
+        expr: ci_fleet_autoscaler_in_flight_operation == 1
+        for: 5m
+        labels:
+          severity: warning
+          service: ci-fleet
+        annotations:
+          summary: "autoscaler stuck mid-scale-event for 5+ min"
+          description: >-
+            A scale subprocess has been in flight longer than the
+            5-minute upper bound. /healthz on the autoscaler is
+            now returning 503; manual intervention may be
+            required. See RUNBOOK "What to do if autoscaler is
+            stuck mid-scale-up".
+          runbook: "https://github.com/bmckenziedev/ci-fleet/blob/main/RUNBOOK.md#autoscaler-operations"
+
+  - name: ci-fleet-errors
+    interval: 30s
+    rules:
+      - alert: CiFleetAuthHelperErrorRate
+        expr: |
+          rate(ci_fleet_auth_helper_token_requests_total{result="error"}[5m]) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+          service: ci-fleet
+        annotations:
+          summary: "auth-helper /registration-token error rate > 0.1/s for 5 min"
+          description: >-
+            Sustained errors minting registration tokens. New
+            ephemeral runners are failing to register; existing
+            runners continue until their next re-spawn.
+
+      - alert: CiFleetGitHubApiErrors
+        # Spans both auth-helper and github-runner-exporter; either
+        # service emitting GitHub API errors is the same upstream
+        # issue (rate limit, network blip, App permissions changed).
+        expr: |
+          sum by (service) (rate(ci_fleet_github_api_requests_total{result="error"}[5m])) > 0.05
+          or
+          sum by (service) (rate(ci_fleet_auth_helper_github_api_requests_total{result="error"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          service: ci-fleet
+        annotations:
+          summary: "GitHub API error rate elevated for {{ $labels.service }}"
+          description: >-
+            Possible rate limit, network blip, or App permissions
+            misconfiguration. Inspect the affected service's logs
+            and the GitHub App's "Recent Deliveries" panel.

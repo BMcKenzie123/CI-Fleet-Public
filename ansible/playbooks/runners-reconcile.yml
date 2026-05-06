@@ -1,0 +1,58 @@
+---
+# Single-runner targeted re-apply of the github_runner role,
+# invoked by the runner_reconciler systemd timer when a runner has
+# been GitHub-deregistered while its LXC is still alive (RUNBOOK
+# "Runner agent crashed/deregistered"). Phase 8x.
+#
+# The reconciler invokes this as:
+#   ansible-playbook -i <inventory> runners-reconcile.yml \
+#       --vault-password-file /etc/ci-fleet/vault-pass \
+#       -e reconciler_target_runner=runner-light-NN
+#
+# Operators can also call it manually for a one-off re-register —
+# faster than `runners.yml` against the full fleet when one runner
+# is the known offender. Idempotent on healthy runners (the
+# github_runner role short-circuits when its converged).
+
+- name: Re-register one CI runner (reconciler-driven)
+  hosts: app1
+  connection: local
+  become: true
+  tags: [runners-reconcile]
+  tasks:
+    - name: Validate reconciler-target inputs
+      ansible.builtin.assert:
+        that:
+          - reconciler_target_runner is defined
+          - reconciler_target_runner is match('^runner-(light|heavy)-[0-9]{2,3}$')
+        fail_msg: >-
+          runners-reconcile requires reconciler_target_runner
+          (matching ^runner-(light|heavy)-NN$) — passed via
+          `-e reconciler_target_runner=...`.
+
+    - name: Look up the runner's declared config in inventory
+      # The runners list is the source of truth (RUNBOOK "Add,
+      # remove, or scale a runner"). If the named runner isn't in
+      # inventory the reconciler shouldn't conjure one up — the
+      # operator removed it intentionally and the offline signal is
+      # stale.
+      ansible.builtin.set_fact:
+        _matching_runners: >-
+          {{ runners | selectattr('name', 'equalto', reconciler_target_runner) | list }}
+
+    - name: Fail if runner is not declared in inventory
+      ansible.builtin.fail:
+        msg: >-
+          {{ reconciler_target_runner }} is not in the inventory's
+          `runners` list. The reconciler will keep skipping this
+          runner until it's either re-added to inventory or
+          force-removed via scripts/nuke-runner.sh.
+      when: _matching_runners | length == 0
+
+    - name: Apply github_runner role for the single named runner
+      ansible.builtin.include_role:
+        name: github_runner
+      vars:
+        runner_name: "{{ _matching_runners[0].name }}"
+        runner_profile: "{{ _matching_runners[0].profile }}"
+        runner_labels: "{{ _matching_runners[0].labels }}"

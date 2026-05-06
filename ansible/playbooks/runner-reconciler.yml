@@ -1,0 +1,17 @@
+---
+# Install / update the host-level runner reconciliation timer.
+# Phase 8x. Sibling of autoscaler.yml; both target the host and
+# both run with `connection: local` because the host is also the
+# Ansible controller (ADR-0025).
+#
+# Inventory wires this in via `ci_runner_reconciler` in
+# group_vars/lxd_hosts/tenants.yml. Set `enabled: true` to bring
+# it up; the role is a no-op until then.
+
+- name: Install ci-fleet runner reconciler
+  hosts: app1
+  connection: local
+  become: true
+  tags: [runner-reconciler]
+  roles:
+    - role: runner_reconciler
